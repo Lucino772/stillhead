@@ -87,6 +87,9 @@ jobs:
       MISE_PYTHON_VERSION: ${{ matrix.python-version }}
     steps:
       - uses: actions/checkout@v7
+      - name: Provide unzip for mise-action on Windows
+        if: runner.os == 'Windows'
+        run: choco install unzip --yes --no-progress
       - uses: jdx/mise-action@v4
       - uses: actions/download-artifact@v8
         with:
