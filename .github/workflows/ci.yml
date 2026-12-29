@@ -51,9 +51,45 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: jdx/mise-action@v4
+      - run: rm -rf dist
       - run: mise run build
+      - name: Check for exactly one wheel and one source archive
+        run: |
+          shopt -s nullglob
+          files=(dist/*)
+          wheels=(dist/stillhead-*.whl)
+          sources=(dist/stillhead-*.tar.gz)
+          [[ ${#files[@]} == 2 && ${#wheels[@]} == 1 && ${#sources[@]} == 1 ]]
       - uses: actions/upload-artifact@v7
         with:
           name: dist
           path: dist/
           if-no-files-found: error
+
+  smoke:
+    name: Installed package (${{ matrix.os }}, ${{ matrix.install }})
+    needs: build
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        install: [wheel]
+        python-version: ["3.12"]
+        include:
+          - os: ubuntu-latest
+            install: minimum
+            python-version: "3.10"
+          - os: ubuntu-latest
+            install: sdist
+            python-version: "3.12"
+    env:
+      MISE_PYTHON_VERSION: ${{ matrix.python-version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v4
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+      - run: python -I tests/smoke.py ${{ matrix.install }}
