@@ -10,12 +10,20 @@ if TYPE_CHECKING:
 
 
 class InvalidSchemaName(ValueError):
-    """A schema name that is not a lowercase identifier."""
+    """A schema name with invalid syntax or too many bytes."""
 
-    def __init__(self, schema: str, pattern: str) -> None:
+    def __init__(self, schema: str, pattern: str, limit: int | None = None) -> None:
+        requirement = f"match {pattern}" if limit is None else f"fit in {limit} bytes"
+        super().__init__(f"schema {schema!r} must {requirement}.")
+
+
+class SchemaUnavailable(ValueError):
+    """PostgreSQL did not select the requested schema."""
+
+    def __init__(self, schema: str, current: str | None) -> None:
         super().__init__(
-            f"schema {schema!r} must match {pattern}, because it goes into "
-            f"SQL without quotes."
+            f"Requested schema {schema!r}, but current_schema() returned {current!r}. "
+            "Check that the schema exists and the role has USAGE on it."
         )
 
 

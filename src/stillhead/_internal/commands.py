@@ -47,7 +47,9 @@ def emit_upgrade_sql(
 ) -> None:
     """Print the upgrade as SQL, and do not change the database.
 
-    With a schema, the SQL starts by setting the search path.
+    With a schema, the SQL starts by setting the search path. Offline names
+    must fit PostgreSQL's default 63-byte limit. Checking the actual server
+    limit and whether the role can select the schema requires a live connection.
     """
     if schema is not None:
         check_schema(schema, make_url(url).get_backend_name())

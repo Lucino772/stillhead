@@ -41,3 +41,20 @@ def test_offline_sql_refuses_a_schema_name_that_is_not_an_identifier(
         commands.emit_upgrade_sql(
             alpha, "postgresql+psycopg://unused/unused", "head", 'x"; DROP TABLE y; --'
         )
+
+
+@pytest.mark.parametrize("schema", ["orders\n", "t" * 64])
+def test_offline_sql_rejects_invalid_names_before_output(
+    alpha: ValidatedModule, schema: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(InvalidSchemaName):
+        commands.emit_upgrade_sql(alpha, "postgresql://unused/unused", "head", schema)
+    assert capsys.readouterr().out == ""
+
+
+def test_offline_sql_allows_63_bytes(
+    alpha: ValidatedModule, capsys: pytest.CaptureFixture[str]
+) -> None:
+    schema = "t" * 63
+    commands.emit_upgrade_sql(alpha, "postgresql://unused/unused", "head", schema)
+    assert f'SET search_path TO "{schema}"' in capsys.readouterr().out
