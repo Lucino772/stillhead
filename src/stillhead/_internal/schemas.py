@@ -6,27 +6,41 @@ from typing import TYPE_CHECKING
 
 from sqlalchemy import text
 
-from stillhead.errors import InvalidSchemaName, OpenTransaction, SchemaNotSupported
+from stillhead.env import _is_autocommit
+from stillhead.errors import (
+    AutocommitConnection,
+    InvalidSchemaName,
+    OpenTransaction,
+    SchemaNotSupported,
+    SchemaUnavailable,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Generator
 
     from sqlalchemy import Connection
 
-_IDENTIFIER = re.compile(r"^[a-z_][a-z0-9_]*$")
+_IDENTIFIER = re.compile(r"[a-z_][a-z0-9_]*")
 
 _UNSUPPORTED = "sqlite"
 
 
 def check_schema(schema: str, dialect: str) -> None:
-    """Raise an error when the database cannot use the schema.
+    """Validate offline SQL against PostgreSQL's default 63-byte limit."""
+    _check_identifier(schema, dialect)
+    _check_length(schema, 63)
 
-    Raises on SQLite, and for a schema name that is not a lowercase identifier.
-    """
+
+def _check_length(schema: str, limit: int) -> None:
+    if len(schema.encode()) > limit:
+        raise InvalidSchemaName(schema, _IDENTIFIER.pattern, limit)
+
+
+def _check_identifier(schema: str, dialect: str) -> None:
     if dialect == _UNSUPPORTED:
         raise SchemaNotSupported(schema)
 
-    if not _IDENTIFIER.match(schema):
+    if not _IDENTIFIER.fullmatch(schema):
         raise InvalidSchemaName(schema, _IDENTIFIER.pattern)
 
 
@@ -39,29 +53,35 @@ def use_schema(connection: Connection, schema: str) -> Generator[None]:
     the block ends is rolled back, and an error is raised. After the block, sets
     the previous search path again.
 
-    Raises an error on SQLite, and for a schema name that is not a lowercase
-    identifier.
+    Requires a transactional connection. PostgreSQL supplies the identifier
+    byte limit and must resolve the name exactly for the current role before
+    the search path is committed.
     """
-    check_schema(schema, connection.dialect.name)
-
+    _check_identifier(schema, connection.dialect.name)
     if connection.in_transaction():
         raise OpenTransaction(at_end_of_block=False)
-    # Postgres gives the path in a form that it accepts back. Do not quote it.
-    previous = connection.execute(text("SHOW search_path")).scalar_one()
-    connection.execute(text(f'SET search_path TO "{schema}"'))
-    connection.commit()
+    if _is_autocommit(connection):
+        raise AutocommitConnection()
+
+    with connection.begin():
+        limit = connection.execute(text("SHOW max_identifier_length")).scalar_one()
+        _check_length(schema, int(limit))
+        previous = connection.execute(text("SHOW search_path")).scalar_one()
+        connection.execute(text(f'SET search_path TO "{schema}"'))
+        current = connection.execute(text("SELECT current_schema()")).scalar_one()
+        if current != schema:
+            raise SchemaUnavailable(schema, current)
 
     try:
         yield
-    except BaseException:
+    finally:
+        left_open = connection.in_transaction()
         connection.rollback()
-        connection.execute(text(f"SET search_path TO {previous}"))
-        connection.commit()
-        raise
+        with connection.begin():
+            connection.execute(
+                text("SELECT set_config('search_path', :previous, false)"),
+                {"previous": previous},
+            )
 
-    left_open = connection.in_transaction()
-    connection.rollback()
-    connection.execute(text(f"SET search_path TO {previous}"))
-    connection.commit()
     if left_open:
         raise OpenTransaction(at_end_of_block=True)
