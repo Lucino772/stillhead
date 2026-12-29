@@ -70,7 +70,7 @@ call or a copy.
 
 ## Apply migrations
 
-Call `apply_pending` when your application starts:
+If only one instance starts at a time, call `apply_pending` at startup:
 
 ```python
 from sqlalchemy import create_engine
@@ -83,16 +83,18 @@ apply_pending([NOTES, SYNC], engine)
 `apply_pending`:
 
 - validates each module, and the modules together;
+- checks all stamps against the revision IDs of their modules before the first upgrade;
 - applies the pending revisions of each module, up to head;
 - does nothing when no revision is pending;
 - applies the modules in name order;
 - accepts an `Engine` or a URL, and disposes of the engine that it makes from a URL.
 
+If a revision fails, earlier modules may already have committed.
 `apply_pending` does not read environment variables.
 
-**Only one process can apply migrations at a time.** stillhead does not lock the database. When
-several instances of your application can start at the same time, do not use `apply_pending`.
-Apply the migrations with the CLI, in a release step.
+**Run migrations from one process at a time.** Neither `apply_pending` nor the CLI prevents
+concurrent runs. If several instances can start together, run migrations once with the CLI
+in a release step before starting them.
 
 ## Use a schema
 
@@ -115,6 +117,10 @@ with engine.connect() as connection, use_schema(connection, "orders"):
 
 `use_schema` sets the search path to one schema during the block. After the block, it sets the
 previous search path again.
+
+With a live connection, `use_schema` checks the server’s identifier length limit and verifies that
+Postgres selects the exact schema for the current role. Offline, `upgrade --sql` checks only
+the name’s syntax and the default 63-byte limit. It cannot check existence or access.
 
 - Give one schema. Do not give a list such as `orders, public`: autogenerate then sees the tables
   in `public` and drops them.
@@ -233,6 +239,8 @@ def test_revisions_match_models(engine):
 - `validate_module_set` checks each module. It also checks that no two modules have the same name,
   and that no prefix starts another prefix.
 - `empty_namespaces` drops the tables of the modules before the block and after it.
+  If a view or foreign key outside the selected modules depends on one of these tables,
+  Postgres refuses the whole drop. The error detail identifies the dependency.
 - `assert_migrations_match_models` applies all the revisions, then compares the database with the
   models.
 
@@ -246,7 +254,8 @@ need more explanation.
 
 ### `DatabaseAheadOfBuild`
 
-The database has a stamp that this build does not have. There are two causes:
+The stamp must exactly match a revision ID in this build. An abbreviation or an alias such
+as `head` is invalid as a stamp. A revision can be missing for two common reasons:
 
 - **A newer build migrated the database.** Install that build, or a newer one. Do not change the
   stamp to an older revision: the newer revisions can delete columns that the old build uses.
