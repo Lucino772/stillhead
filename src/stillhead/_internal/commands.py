@@ -27,7 +27,9 @@ def upgrade(
     revision: str = "head",
 ) -> None:
     """Upgrade the module to a revision. The default is head."""
-    command.upgrade(_build_config(module, connection), revision)
+    config = _build_config(module, connection)
+    _checked_history(module, connection, config)
+    command.upgrade(config, revision)
 
 
 def downgrade(
@@ -36,7 +38,9 @@ def downgrade(
     revision: str,
 ) -> None:
     """Downgrade the module to a revision."""
-    command.downgrade(_build_config(module, connection), revision)
+    config = _build_config(module, connection)
+    _checked_history(module, connection, config)
+    command.downgrade(config, revision)
 
 
 def emit_upgrade_sql(
@@ -102,28 +106,27 @@ def pending_revisions(
 
     Raises an error when the stamp is not a revision of this build.
     """
-    scripts = ScriptDirectory.from_config(_build_config(module))
+    scripts, head, current = _checked_history(module, connection, _build_config(module))
+    if head is None:
+        return ()
+    return tuple(script.revision for script in scripts.iterate_revisions(head, current))
+
+
+def _checked_history(
+    module: ValidatedModule, connection: Connection, config: Config
+) -> tuple[ScriptDirectory, str | None, str | None]:
+    """Only explicit command targets may use Alembic aliases or prefixes."""
+    scripts = ScriptDirectory.from_config(config)
     head = scripts.get_current_head()
     current = database_revision(module, connection)
-
-    if head is None:
-        # A stamp with no revisions on disk: the build lost its revisions.
-        if current is not None:
-            raise DatabaseAheadOfBuild(module.name, current, None, module.version_table)
-        return ()
-
     if current is not None:
-        # The revision map raises the specific error. The script directory
-        # wraps it in a generic one.
         try:
-            scripts.revision_map.get_revision(current)
-        except ResolutionError as error:
-            raise DatabaseAheadOfBuild(
-                module.name, current, head, module.version_table
-            ) from error
-
-    walked = scripts.iterate_revisions(head, current)
-    return tuple(script.revision for script in walked)
+            resolved = scripts.revision_map.get_revision(current)
+        except ResolutionError:
+            resolved = None
+        if resolved is None or resolved.revision != current:
+            raise DatabaseAheadOfBuild(module.name, current, head, module.version_table)
+    return scripts, head, current
 
 
 def _build_config(

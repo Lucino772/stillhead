@@ -12,7 +12,9 @@ from stillhead._internal.validation import validate_module_set
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
-    from stillhead._internal.module import ModuleMigrations
+    from sqlalchemy import Connection
+
+    from stillhead._internal.module import ModuleMigrations, ValidatedModule
 
 
 def apply_pending(
@@ -23,9 +25,12 @@ def apply_pending(
 ) -> None:
     """Apply the pending revisions of each module, up to head.
 
-    Validates the modules first, then applies them in name order. Does nothing
+    Checks all module stamps in name order before the first upgrade. Does nothing
     when no revision is pending. Accepts an engine or a URL, and disposes of
     the engine that it makes from a URL.
+
+    Upgrades are not atomic across modules. A failure inside a revision
+    can leave earlier modules committed.
 
     Does not lock the database: only one process can apply migrations at a
     time. Raises an error when a stamp is not a revision of this build.
@@ -38,9 +43,16 @@ def apply_pending(
         if schema is not None:
             stack.enter_context(use_schema(connection, schema))
 
-        for module in listed:
-            if pending_revisions(module, connection):
+        for module, pending in _preflight(listed, connection):
+            if pending:
                 upgrade(module, connection)
+
+
+def _preflight(
+    modules: Iterable[ValidatedModule], connection: Connection
+) -> list[tuple[ValidatedModule, tuple[str, ...]]]:
+    """Collect every pending history before allowing any module to run."""
+    return [(module, pending_revisions(module, connection)) for module in modules]
 
 
 @contextmanager
