@@ -9,7 +9,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.pool import QueuePool
 
 from stillhead import apply_pending, commands, define_module, validate_module
-from stillhead._internal.cli import DATABASE_URL_VARIABLE
+from stillhead._internal.cli import DATABASE_URL_VARIABLE, main
 from stillhead.errors import DatabaseAheadOfBuild
 from stillhead.testing import empty_namespaces
 from tests.integration.conftest import enforcing_foreign_keys
@@ -453,3 +453,65 @@ def test_sql_mode_never_emits_create_schema(
     emitted = capsys.readouterr().out
     assert "CREATE SCHEMA" not in emitted
     assert "CREATE TABLE notes_note" in emitted
+
+
+@pytest.mark.parametrize("stamp", ["0001", "head", "heads", "base"])
+def test_status_requires_exact_stamp(
+    notes: ValidatedModule,
+    sqlite_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    stamp: str,
+) -> None:
+    apply_pending([notes], sqlite_engine)
+    _stamp(notes, sqlite_engine, stamp)
+    monkeypatch.setenv(DATABASE_URL_VARIABLE, _url_of(sqlite_engine))
+    module = ["--module", "mod_local.notes.module:MODULE"]
+    assert main(["current", *module]) == 0
+    assert capsys.readouterr().out.strip() == stamp
+    assert main(["status", *module]) == 1
+    error = capsys.readouterr().err
+    assert f"stamp {stamp!r}" in error
+    assert notes.version_table in error
+
+
+@pytest.mark.parametrize("stamp", ["0001", "head", "000", "missing"])
+@pytest.mark.parametrize("direction", ["upgrade", "downgrade"])
+def test_online_requires_exact_stamp(
+    notes: ValidatedModule,
+    sqlite_engine: Engine,
+    tmp_path: Path,
+    stamp: str,
+    direction: str,
+) -> None:
+    later = _later_build_of(notes, tmp_path / "later")
+    apply_pending([notes], sqlite_engine)
+    _stamp(notes, sqlite_engine, stamp)
+    with sqlite_engine.connect() as connection:
+        with pytest.raises(DatabaseAheadOfBuild) as raised:
+            if direction == "upgrade":
+                commands.upgrade(later, connection, "head")
+            else:
+                commands.downgrade(later, connection, "base")
+        assert raised.value.module == notes.name
+        assert raised.value.stamped == stamp
+        assert raised.value.head == LATER_BUILD_REVISION
+        assert commands.database_revision(notes, connection) == stamp
+    assert "notes_note" in _tables_in(sqlite_engine)
+
+
+@pytest.mark.parametrize("stamp", ["missing", "head"])
+def test_startup_checks_all_stamps_before_upgrade(
+    notes: ValidatedModule,
+    sync: ValidatedModule,
+    prefix_engine: Engine,
+    stamp: str,
+) -> None:
+    apply_pending([sync], prefix_engine)
+    _stamp(sync, prefix_engine, stamp)
+    before = _tables_in(prefix_engine)
+    with pytest.raises(DatabaseAheadOfBuild) as raised:
+        apply_pending([sync, notes], prefix_engine)
+    assert raised.value.module == sync.name
+    assert raised.value.stamped == stamp
+    assert _tables_in(prefix_engine) == before
