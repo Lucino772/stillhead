@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING
 
 from alembic import command
@@ -141,7 +142,16 @@ def _build_config(
     """
     config = Config()
     config.set_main_option("script_location", TEMPLATE_LOCATION)
-    config.set_main_option("version_locations", str(module.versions_path))
+    versions = str(module.versions_path)
+    if os.pathsep in versions:
+        message = (
+            f"module {module.name!r}: Alembic splits versions_path {versions} "
+            f"at the path separator {os.pathsep!r}. Choose a directory without it."
+        )
+        raise ValueError(message)
+    config.set_main_option("version_locations", versions.replace("%", "%%"))
+    # Alembic before 1.16 reads only the legacy option.
+    config.set_main_option("version_path_separator", "os")
     config.set_main_option("path_separator", "os")
     # Option values are interpolated, so a literal percent sign is doubled.
     config.set_main_option("file_template", "%%(rev)s_%%(slug)s")
