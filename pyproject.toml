@@ -1,6 +1,6 @@
 [project]
 name = "stillhead"
-version = "0.1.0"
+version = "0.1.1"
 description = "Alembic migrations for modules that share one database, each with its own tables, revisions and version table."
 readme = "README.md"
 license = "MIT"
