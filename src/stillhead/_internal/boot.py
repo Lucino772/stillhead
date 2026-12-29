@@ -12,9 +12,7 @@ from stillhead._internal.validation import validate_module_set
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
-    from sqlalchemy import Connection
-
-    from stillhead._internal.module import ModuleMigrations, ValidatedModule
+    from stillhead._internal.module import ModuleMigrations
 
 
 def apply_pending(
@@ -43,16 +41,12 @@ def apply_pending(
         if schema is not None:
             stack.enter_context(use_schema(connection, schema))
 
-        for module, pending in _preflight(listed, connection):
+        pending_by_module = [
+            (module, pending_revisions(module, connection)) for module in listed
+        ]
+        for module, pending in pending_by_module:
             if pending:
                 upgrade(module, connection)
-
-
-def _preflight(
-    modules: Iterable[ValidatedModule], connection: Connection
-) -> list[tuple[ValidatedModule, tuple[str, ...]]]:
-    """Collect every pending history before allowing any module to run."""
-    return [(module, pending_revisions(module, connection)) for module in modules]
 
 
 @contextmanager
