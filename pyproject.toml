@@ -20,7 +20,7 @@ stillhead = "stillhead._internal.cli:main"
 hook-dirs = "stillhead.__pyinstaller:get_hook_dirs"
 
 [build-system]
-requires = ["uv_build>=0.12.18,<0.13.0"]
+requires = ["uv_build>=0.12.18,<0.15.0"]
 build-backend = "uv_build"
 
 # psycopg and testcontainers run the Postgres tests, and pyinstaller runs the
