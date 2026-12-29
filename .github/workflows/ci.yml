@@ -25,6 +25,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: jdx/mise-action@v4
+      - run: uv lock --check
       - run: mise run deps:sync
       - run: mise run lint
 
@@ -41,9 +42,22 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: jdx/mise-action@v4
+      - run: uv lock --check
       - run: mise run deps:sync
-      # The runner has Docker, so the Postgres tests run too.
-      - run: mise run test
+      - id: pytest
+        run: mise run test
+        env:
+          STILLHEAD_STRICT_INTEGRATION: "1"
+          PYTEST_ADDOPTS: --junitxml=pytest.xml
+      - name: Check integration results
+        if: always() && steps.pytest.outcome != 'skipped'
+        run: .venv/bin/python tests/report_results.py pytest.xml >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always() && steps.pytest.outcome != 'skipped'
+        with:
+          name: pytest-${{ matrix.python-version }}
+          path: pytest.xml
+          if-no-files-found: error
 
   build:
     name: Build
