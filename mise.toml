@@ -68,6 +68,10 @@ run = "uv run pytest -m 'not integration'"
 description = "Run the tests that open a database engine or build a bundle."
 run = "uv run pytest -m integration -n auto"
 
+[tasks."test:installed"]
+description = "Build and test the installed wheel, source archive and minimum dependencies."
+run = "python -I scripts/check_installed.py"
+
 [tasks."test"]
 description = "Run all the tests."
 run = "uv run pytest -n auto"
