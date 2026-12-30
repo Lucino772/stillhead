@@ -24,12 +24,36 @@ def notes_package(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-def run(
-    tmp_path: Path, notes_package: Path, monkeypatch: pytest.MonkeyPatch
-) -> Callable[..., str]:
-    cli = Path(sys.executable).with_name(
+def cli() -> Path:
+    return Path(sys.executable).with_name(
         "stillhead.exe" if os.name == "nt" else "stillhead"
     )
+
+
+@pytest.mark.parametrize("command", ["onboard", "guide"])
+def test_offline_instructions(
+    command: str, cli: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("STILLHEAD_DATABASE_URL", raising=False)
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    result = subprocess.run(
+        [cli, command], cwd=tmp_path, check=True, text=True, capture_output=True
+    )
+    assert result.stderr == ""
+    if command == "onboard":
+        assert "stillhead guide" in result.stdout
+        assert "--autogenerate" not in result.stdout
+    else:
+        assert "stillhead revision --autogenerate" in result.stdout
+        assert "stillhead plan --module" in result.stdout
+        assert "STILLHEAD_DATABASE_URL" in result.stdout
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.fixture
+def run(
+    cli: Path, tmp_path: Path, notes_package: Path, monkeypatch: pytest.MonkeyPatch
+) -> Callable[..., str]:
     monkeypatch.setenv("PYTHONPATH", str(notes_package.parent))
     monkeypatch.setenv("STILLHEAD_DATABASE_URL", "sqlite:///test.db")
 

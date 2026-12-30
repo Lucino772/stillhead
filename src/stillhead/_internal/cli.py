@@ -13,6 +13,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.exc import SQLAlchemyError
 
 from stillhead import apply_pending, commands
+from stillhead._internal.guidance import GUIDE, ONBOARD
 from stillhead._internal.module import ModuleMigrations, ValidatedModule
 from stillhead._internal.schemas import use_schema
 from stillhead._internal.validation import validate_module
@@ -41,6 +42,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     arguments = _parser().parse_args(argv)
 
     command_name: str = arguments.command
+
+    if command_name == "guide":
+        print(GUIDE)
+        return 0
+    if command_name == "onboard":
+        print(ONBOARD)
+        return 0
 
     try:
         if command_name == "status":
@@ -217,32 +225,60 @@ def _database_url() -> str:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="stillhead",
-        description="Inspect and run module migrations.",
+        description="Inspect and run module migrations. Run 'stillhead guide' for the workflow.",
     )
     subcommands = parser.add_subparsers(dest="command", required=True)
 
-    def subcommand(name: str, summary: str) -> argparse.ArgumentParser:
-        created = subcommands.add_parser(name, help=summary)
+    for name, summary in (
+        ("guide", "print the migration workflow and examples"),
+        ("onboard", "print instructions to copy into AGENTS.md or CLAUDE.md"),
+    ):
+        subcommands.add_parser(name, help=summary, description=summary)
+
+    def subcommand(
+        name: str, summary: str, example: str = ""
+    ) -> argparse.ArgumentParser:
+        created = subcommands.add_parser(
+            name,
+            help=summary,
+            description=summary,
+            epilog=f"stillhead {name} --module myapp.notes.migrations:NOTES{example}",
+            formatter_class=argparse.RawDescriptionHelpFormatter,
+        )
         created.add_argument("--schema", default=None, help=SCHEMA_HELP)
         return created
 
     upgrade = subcommand("upgrade", "apply pending revisions")
     upgrade.add_argument("--module", required=True, help=MODULE_HELP)
-    upgrade.add_argument("--revision", default="head")
+    upgrade.add_argument(
+        "--revision", default="head", help="target revision (default: head)"
+    )
     upgrade.add_argument(
         "--sql",
         action="store_true",
         help="print the DDL instead of running it",
     )
 
-    downgrade = subcommand("downgrade", "revert to a revision")
+    downgrade = subcommand(
+        "downgrade", "revert to a revision", " --revision REVISION_ID"
+    )
     downgrade.add_argument("--module", required=True, help=MODULE_HELP)
-    downgrade.add_argument("--revision", required=True)
+    downgrade.add_argument(
+        "--revision",
+        required=True,
+        help="target revision ID or base to undo all revisions",
+    )
 
-    revision = subcommand("revision", "create a revision file")
+    revision = subcommand(
+        "revision", "create a revision file", ' -m "add title" --autogenerate'
+    )
     revision.add_argument("--module", required=True, help=MODULE_HELP)
-    revision.add_argument("-m", "--message", required=True)
-    revision.add_argument("--autogenerate", action="store_true")
+    revision.add_argument("-m", "--message", required=True, help="describe the change")
+    revision.add_argument(
+        "--autogenerate",
+        action="store_true",
+        help=f"compare module metadata with its tables in {DATABASE_URL_VARIABLE} and generate a draft for review",
+    )
 
     status = subcommand("status", "head vs database, per module")
     # Not required: the missing-module error shows the reference format.
@@ -250,7 +286,7 @@ def _parser() -> argparse.ArgumentParser:
         "--module", action="append", help=f"{MODULE_HELP}; repeat per module"
     )
 
-    plan = subcommand("plan", "list pending revisions in upgrade order")
+    plan = subcommand("plan", "list pending revisions in upgrade order", " --json")
     plan.add_argument(
         "--module",
         action="append",

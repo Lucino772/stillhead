@@ -94,6 +94,16 @@ Each `MigrationStep` includes the original plan. Its `state` tells you what happ
 | `planned` | A dry run found pending revisions. |
 | `skipped` | The module has no pending revisions. |
 
+## Coding agents
+
+Run `stillhead onboard` and copy its output into your project's `AGENTS.md` or
+`CLAUDE.md`. It tells agents to run `stillhead guide` before working on migrations.
+Both commands print Markdown without editing files or connecting to a database.
+
+For schema changes, edit the models first, then use `stillhead revision` with
+`--autogenerate`. Review and edit the generated file. For example, replace a
+drop and add with a rename to preserve existing values.
+
 ## CLI
 
 ```sh
