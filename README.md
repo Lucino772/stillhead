@@ -198,6 +198,8 @@ notes = validate_module(NOTES)
 
 with engine.connect() as connection:
     commands.pending_revisions(notes, connection)  # ('0002_tags',), newest first
+    plan = commands.pending_revisions(notes, connection, as_plan=True)
+    print(plan.current, plan.head, plan.pending)  # pending in upgrade order
     commands.upgrade(notes, connection)  # to head
     commands.database_revision(notes, connection)  # '0002_tags', or None
     commands.downgrade(notes, connection, "base")
@@ -207,6 +209,11 @@ commands.script_head(notes)  # '0002_tags', or None
 
 Each function needs a valid module. `validate_module` returns one, with the type
 `ValidatedModule`. A type checker refuses a module that is not valid.
+
+**Branched histories.** Previously, `commands.pending_revisions` could omit a revision on
+the other branch when the database was stamped on one side of a merge. Both forms now
+include every revision Alembic needs to reach head. The default tuple lists the newest
+first. With `as_plan=True`, the command returns a `MigrationPlan` in upgrade order.
 
 ### Transactions
 

@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 from stillhead._internal import commands
-from stillhead._internal.boot import MigrationPlan, apply_pending, plan_pending
+from stillhead._internal.boot import apply_pending, plan_pending
 from stillhead._internal.module import (
+    MigrationPlan,
     ModuleMigrations,
     ValidatedModule,
     define_module,

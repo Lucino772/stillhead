@@ -84,7 +84,31 @@ def test_a_stamp_requires_revisions_on_disk(
         assert not connection.in_transaction()
 
 
-def test_plan_matches_the_revisions_alembic_runs(
+def test_pending_revisions_reads_the_stamp_once_per_call(
+    notes: ValidatedModule, prefix_engine: Engine
+) -> None:
+    with (
+        prefix_engine.connect() as connection,
+        patch.object(
+            commands, "database_revision", wraps=commands.database_revision
+        ) as read,
+    ):
+        pending: tuple[str, ...] = commands.pending_revisions(notes, connection)
+        assert pending == ("0001_notes",)
+        read.assert_called_once_with(notes, connection)
+        read.reset_mock()
+
+        plan: MigrationPlan = commands.pending_revisions(
+            notes, connection, as_plan=True
+        )
+        assert plan == MigrationPlan(
+            module=notes, current=None, head="0001_notes", pending=("0001_notes",)
+        )
+        read.assert_called_once_with(notes, connection)
+        assert not connection.in_transaction()
+
+
+def test_both_forms_include_the_other_branch_alembic_upgrades(
     prefix_engine: Engine, tmp_path: Path
 ) -> None:
     # The IDs deliberately sort in a different order from the upgrades.
@@ -118,14 +142,18 @@ def downgrade():
         commands.upgrade(module, connection, "zulu")
         applied.clear()
 
-        (plan,) = plan_pending([module], connection)
+        pending = commands.pending_revisions(module, connection)
+        assert pending == ("finish", "joined", "alpha")
+        assert commands.pending_revisions(module, connection, as_plan=False) == pending
+        plan = commands.pending_revisions(module, connection, as_plan=True)
+        assert plan_pending([module], connection) == (plan,)
         assert applied == []
         assert plan.current == "zulu"
         assert plan.head == "finish"
         assert plan.pending == ("alpha", "joined", "finish")
-        assert commands.pending_revisions(module, connection) == ("finish", "joined")
         commands.upgrade(module, connection)
         assert tuple(applied) == plan.pending
+        assert tuple(reversed(applied)) == pending
         del connection.info["applied"]
         assert commands.database_revision(module, connection) == plan.head
 

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal, overload
 
 from alembic import command
 from alembic.config import Config
@@ -10,6 +10,7 @@ from alembic.script import ScriptDirectory
 from alembic.script.revision import ResolutionError
 from sqlalchemy.engine import make_url
 
+from stillhead._internal.module import MigrationPlan
 from stillhead._internal.schemas import check_schema
 from stillhead.errors import DatabaseAheadOfBuild
 
@@ -101,27 +102,46 @@ def script_head(module: ValidatedModule) -> str | None:
     return scripts.get_current_head()
 
 
+@overload
 def pending_revisions(
     module: ValidatedModule,
     connection: Connection,
-) -> tuple[str, ...]:
-    """Return the pending revisions of the module, newest first.
+    *,
+    as_plan: Literal[False] = False,
+) -> tuple[str, ...]: ...
 
+
+@overload
+def pending_revisions(
+    module: ValidatedModule, connection: Connection, *, as_plan: Literal[True]
+) -> MigrationPlan: ...
+
+
+@overload
+def pending_revisions(
+    module: ValidatedModule, connection: Connection, *, as_plan: bool
+) -> tuple[str, ...] | MigrationPlan: ...
+
+
+def pending_revisions(
+    module: ValidatedModule, connection: Connection, *, as_plan: bool = False
+) -> tuple[str, ...] | MigrationPlan:
+    """Return pending IDs newest first, or a plan in upgrade order with as_plan=True.
+
+    Both forms include unapplied revisions on other branches needed for a merge.
     Raises an error when the stamp is not a revision of this build.
     """
-    _, _, pending = _pending_history(module, connection, implicit_base=False)
-    return pending
-
-
-def _pending_history(
-    module: ValidatedModule, connection: Connection, *, implicit_base: bool
-) -> tuple[str | None, str | None, tuple[str, ...]]:
-    """Read the stamp, head and newest-first revisions from one history."""
     scripts, head, current = _checked_history(module, connection, _build_config(module))
-    if head is None:
-        return current, head, ()
-    revisions = scripts.iterate_revisions(head, current, implicit_base=implicit_base)
-    return current, head, tuple(script.revision for script in revisions)
+    pending: tuple[str, ...] = ()
+    if head is not None:
+        # Match Alembic upgrade even when the stamp is on one side of a merge.
+        revisions = scripts.iterate_revisions(head, current, implicit_base=True)
+        pending = tuple(script.revision for script in revisions)
+    if as_plan:
+        return MigrationPlan(
+            module=module, current=current, head=head, pending=pending[::-1]
+        )
+    return pending
 
 
 def _checked_history(
