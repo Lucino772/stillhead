@@ -107,13 +107,34 @@ def test_status_with_no_modules_says_what_it_needs(
     assert "at least one" in message
 
 
-def test_status_takes_module_more_than_once(
-    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("command", ["status", "plan"])
+def test_multiple_modules_still_require_a_database_url(
+    command: str, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.delenv(DATABASE_URL_VARIABLE, raising=False)
 
-    assert main(["status", "--module", ALPHA, "--module", NOTES]) == 1
-    assert DATABASE_URL_VARIABLE in capsys.readouterr().err
+    assert main([command, "--module", ALPHA, "--module", NOTES]) == 1
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert DATABASE_URL_VARIABLE in output.err
+
+
+def test_plan_requires_a_module(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as raised:
+        main(["plan", "--json"])
+    assert raised.value.code == 2
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert "--module" in output.err
+
+
+def test_plan_rejects_a_bad_second_reference(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert main(["plan", "--json", "--module", NOTES, "--module", "bad"]) == 1
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert "package.module:ATTRIBUTE" in output.err
 
 
 # --- The status line --------------------------------------------------------

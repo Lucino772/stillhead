@@ -169,6 +169,11 @@ $ stillhead status --module myapp.notes.migrations:NOTES --module myapp.sync.mig
 notes        db=0002_tags        head=0002_tags        up to date
 sync         db=(none)           head=0001_initial     1 pending
 
+$ stillhead plan --module myapp.sync.migrations:SYNC --module myapp.notes.migrations:NOTES
+notes        db=0002_tags        head=0002_tags        up to date
+sync         db=(none)           head=0001_initial     1 pending
+  0001_initial
+
 $ stillhead upgrade   --module myapp.notes.migrations:NOTES
 $ stillhead upgrade   --module myapp.notes.migrations:NOTES --revision 0001_initial
 $ stillhead upgrade   --module myapp.notes.migrations:NOTES --sql
@@ -181,8 +186,13 @@ $ stillhead downgrade --module myapp.notes.migrations:NOTES --revision base
 - `--sql` prints the SQL. It does not change the database.
 - `--autogenerate` compares the models with the database, and writes the difference as a new
   revision.
-- The CLI exits with `0` when it succeeds and with `1` when it fails. It writes errors to stderr.
-- `status` exits with `0`, also when revisions are pending.
+- The CLI exits with `0` on success, `1` on command failure and `2` for argument parsing errors.
+  It writes errors to stderr.
+- `status` and `plan` exit with `0` even when revisions are pending.
+- `plan` validates the modules together and lists pending IDs in upgrade order without
+  running migrations. `plan --json` returns an array in module name order. Each object has
+  `module`, `current`, `head` and `pending`. Missing stamps and heads are `null`. Modules
+  at head have an empty `pending` array.
 
 Do not use the `alembic` command. It cannot find the configuration, and it does not filter out the
 tables of other modules. Autogenerate then drops those tables.

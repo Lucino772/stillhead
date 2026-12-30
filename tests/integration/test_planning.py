@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from dataclasses import FrozenInstanceError, replace
 from typing import TYPE_CHECKING
 from unittest.mock import patch
@@ -31,6 +32,9 @@ if TYPE_CHECKING:
     from stillhead import ValidatedModule
 
 pytestmark = pytest.mark.integration
+
+NOTES = "mod_local.notes.module:MODULE"
+SYNC = "mod_local.sync.module:MODULE"
 
 
 def test_planning_reads_each_module_once_without_writing(
@@ -111,13 +115,7 @@ def test_status_uses_one_inspection_per_module(
 ) -> None:
     apply_pending([notes], sqlite_engine)
     monkeypatch.setenv(DATABASE_URL_VARIABLE, str(sqlite_engine.url))
-    arguments = [
-        "status",
-        "--module",
-        "mod_local.sync.module:MODULE",
-        "--module",
-        "mod_local.notes.module:MODULE",
-    ]
+    arguments = ["status", "--module", SYNC, "--module", NOTES]
     with (
         patch.object(
             commands, "database_revision", wraps=commands.database_revision
@@ -132,6 +130,90 @@ def test_status_uses_one_inspection_per_module(
         "notes db=0001_notes head=0001_notes up to date",
         "sync db=(none) head=0001_sync 1 pending",
     ]
+
+
+def test_cli_plan_includes_current_pending_and_empty_modules(
+    notes: ValidatedModule,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    empty = define_module(name="empty", metadata=MetaData(), versions_path=tmp_path)
+    monkeypatch.setattr("mod_local.notes.module.EMPTY", empty, raising=False)
+    database = tmp_path / "plan.db"
+    url = f"sqlite:///{database}"
+    monkeypatch.setenv(DATABASE_URL_VARIABLE, url)
+    apply_pending([notes], url)
+    before = database.read_bytes()
+
+    arguments = ["plan", "--module", SYNC, "--module", NOTES]
+    arguments.extend(["--module", "mod_local.notes.module:EMPTY"])
+    with patch("stillhead._internal.cli.plan_pending", wraps=plan_pending) as planner:
+        assert main(arguments) == 0
+        planner.assert_called_once()
+    lines = capsys.readouterr().out.splitlines()
+    assert [" ".join(line.split()) for line in lines] == [
+        "empty db=(none) head=(none) up to date",
+        "notes db=0001_notes head=0001_notes up to date",
+        "sync db=(none) head=0001_sync 1 pending",
+        "0001_sync",
+    ]
+
+    assert main([*arguments, "--json"]) == 0
+    output = capsys.readouterr()
+    assert output.err == ""
+    assert json.loads(output.out) == [
+        {"module": "empty", "current": None, "head": None, "pending": []},
+        {
+            "module": "notes",
+            "current": "0001_notes",
+            "head": "0001_notes",
+            "pending": [],
+        },
+        {
+            "module": "sync",
+            "current": None,
+            "head": "0001_sync",
+            "pending": ["0001_sync"],
+        },
+    ]
+    assert database.read_bytes() == before
+
+
+def test_only_plan_validates_the_modules_together(
+    sqlite_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv(DATABASE_URL_VARIABLE, str(sqlite_engine.url))
+    repeated = ["--module", NOTES] * 2
+    assert main(["plan", "--json", *repeated]) == 1
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert "two modules have the name 'notes'" in output.err
+
+    assert main(["status", *repeated]) == 0
+    assert capsys.readouterr().out.count("1 pending") == 2
+
+
+def test_cli_plan_prints_no_partial_json_on_an_incompatible_stamp(
+    sync: ValidatedModule,
+    sqlite_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv(DATABASE_URL_VARIABLE, str(sqlite_engine.url))
+    apply_pending([sync], sqlite_engine)
+    with sqlite_engine.begin() as connection:
+        connection.exec_driver_sql(
+            "UPDATE sync_alembic_version SET version_num = 'future'"
+        )
+
+    arguments = ["plan", "--json", "--module", NOTES, "--module", SYNC]
+    assert main(arguments) == 1
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert "module 'sync' has the stamp 'future'" in output.err
 
 
 def test_pending_revisions_and_plan_include_the_other_branch_alembic_upgrades(

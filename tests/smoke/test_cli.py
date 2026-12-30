@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sqlite3
@@ -56,6 +57,15 @@ def test_revision_and_repeat_upgrade(
     (generated,) = set(versions.glob("*.py")) - before
     head = generated.name.split("_", 1)[0]
     assert run("status") == f"notes db=(none) head={head} 2 pending"
+    assert run("plan") == f"notes db=(none) head={head} 2 pending 0001_notes {head}"
+    assert json.loads(run("plan", "--json")) == [
+        {
+            "module": "notes",
+            "current": None,
+            "head": head,
+            "pending": ["0001_notes", head],
+        }
+    ]
     for _ in range(2):
         run("upgrade")
         with closing(sqlite3.connect(tmp_path / "test.db")) as db:
