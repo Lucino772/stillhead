@@ -109,10 +109,19 @@ def pending_revisions(
 
     Raises an error when the stamp is not a revision of this build.
     """
+    _, _, pending = _pending_history(module, connection, implicit_base=False)
+    return pending
+
+
+def _pending_history(
+    module: ValidatedModule, connection: Connection, *, implicit_base: bool
+) -> tuple[str | None, str | None, tuple[str, ...]]:
+    """Read the stamp, head and newest-first revisions from one history."""
     scripts, head, current = _checked_history(module, connection, _build_config(module))
     if head is None:
-        return ()
-    return tuple(script.revision for script in scripts.iterate_revisions(head, current))
+        return current, head, ()
+    revisions = scripts.iterate_revisions(head, current, implicit_base=implicit_base)
+    return current, head, tuple(script.revision for script in revisions)
 
 
 def _checked_history(

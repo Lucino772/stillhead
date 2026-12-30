@@ -1,0 +1,173 @@
+from __future__ import annotations
+
+from dataclasses import FrozenInstanceError, replace
+from typing import TYPE_CHECKING
+from unittest.mock import patch
+
+import pytest
+from sqlalchemy import MetaData, event, inspect, text
+
+from stillhead import (
+    MigrationPlan,
+    apply_pending,
+    commands,
+    define_module,
+    plan_pending,
+    validate_module,
+)
+from stillhead.errors import (
+    DatabaseAheadOfBuild,
+    DuplicateModuleName,
+    DuplicateNamespace,
+    SchemaNotSupported,
+)
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from sqlalchemy import Engine
+
+    from stillhead import ValidatedModule
+
+pytestmark = pytest.mark.integration
+
+
+def test_planning_reads_each_module_once_without_writing(
+    notes: ValidatedModule, sync: ValidatedModule, prefix_engine: Engine, tmp_path: Path
+) -> None:
+    empty = define_module(name="empty", metadata=MetaData(), versions_path=tmp_path)
+    apply_pending([notes], prefix_engine)
+
+    with prefix_engine.connect() as connection:
+        statements: list[str] = []
+
+        @event.listens_for(connection, "before_cursor_execute")
+        def record(_conn: object, _cursor: object, statement: str, *_: object) -> None:
+            statements.append(statement)
+
+        with patch.object(
+            commands, "database_revision", wraps=commands.database_revision
+        ) as read:
+            plans = plan_pending(iter([sync, notes, empty]), connection)
+        assert [call.args[0] for call in read.call_args_list] == [empty, notes, sync]
+        assert all(sql.startswith(("SELECT", "PRAGMA")) for sql in statements)
+        assert not connection.in_transaction()
+        assert plans == (
+            MigrationPlan(
+                module=validate_module(empty), current=None, head=None, pending=()
+            ),
+            MigrationPlan(
+                module=notes, current="0001_notes", head="0001_notes", pending=()
+            ),
+            MigrationPlan(
+                module=sync, current=None, head="0001_sync", pending=("0001_sync",)
+            ),
+        )
+        with pytest.raises(FrozenInstanceError):
+            plans[0].pending = ("another",)  # pyright: ignore[reportAttributeAccessIssue]
+        assert set(inspect(connection).get_table_names()) == {
+            "notes_note",
+            notes.version_table,
+        }
+        assert commands.database_revision(notes, connection) == "0001_notes"
+
+
+def test_a_stamp_requires_revisions_on_disk(
+    notes: ValidatedModule, prefix_engine: Engine, tmp_path: Path
+) -> None:
+    apply_pending([notes], prefix_engine)
+    with prefix_engine.connect() as connection:
+        with pytest.raises(DatabaseAheadOfBuild) as raised:
+            plan_pending([replace(notes, versions_path=tmp_path)], connection)
+        assert raised.value.head is None
+        assert raised.value.stamped == "0001_notes"
+        assert not connection.in_transaction()
+
+
+def test_plan_matches_the_revisions_alembic_runs(
+    prefix_engine: Engine, tmp_path: Path
+) -> None:
+    # The IDs deliberately sort in a different order from the upgrades.
+    for revision, parent in [
+        ("start", None),
+        ("zulu", "start"),
+        ("alpha", "start"),
+        ("joined", ("zulu", "alpha")),
+        ("finish", "joined"),
+    ]:
+        (tmp_path / f"{revision}.py").write_text(f"""
+from alembic import op
+
+revision = {revision!r}
+down_revision = {parent!r}
+
+def upgrade():
+    op.get_bind().info["applied"].append(revision)
+
+def downgrade():
+    raise AssertionError("unexpected downgrade")
+""")
+    module = validate_module(
+        define_module(name="example", metadata=MetaData(), versions_path=tmp_path)
+    )
+    with prefix_engine.connect() as connection:
+        applied: list[str] = []
+        connection.info["applied"] = applied
+        (fresh,) = plan_pending([module], connection)
+        assert commands.pending_revisions(module, connection) == fresh.pending[::-1]
+        commands.upgrade(module, connection, "zulu")
+        applied.clear()
+
+        (plan,) = plan_pending([module], connection)
+        assert applied == []
+        assert plan.current == "zulu"
+        assert plan.head == "finish"
+        assert plan.pending == ("alpha", "joined", "finish")
+        assert commands.pending_revisions(module, connection) == ("finish", "joined")
+        commands.upgrade(module, connection)
+        assert tuple(applied) == plan.pending
+        del connection.info["applied"]
+        assert commands.database_revision(module, connection) == plan.head
+
+
+@pytest.mark.parametrize("stamp", ["missing", "head", "0001"])
+def test_planning_preserves_the_callers_transaction_even_on_error(
+    notes: ValidatedModule, prefix_engine: Engine, stamp: str
+) -> None:
+    apply_pending([notes], prefix_engine)
+    with prefix_engine.connect() as connection:
+        transaction = connection.begin()
+        connection.exec_driver_sql("DELETE FROM notes_alembic_version")
+        (plan,) = plan_pending([notes], connection)
+        assert plan.current is None
+        assert plan.pending == ("0001_notes",)
+        assert connection.get_transaction() is transaction
+
+        connection.execute(
+            text("INSERT INTO notes_alembic_version VALUES (:stamp)"), {"stamp": stamp}
+        )
+        with pytest.raises(DatabaseAheadOfBuild) as raised:
+            plan_pending([notes], connection)
+        assert raised.value.stamped == stamp
+        assert raised.value.module == "notes"
+        assert connection.get_transaction() is transaction
+        assert commands.database_revision(notes, connection) == stamp
+        transaction.rollback()
+        assert commands.database_revision(notes, connection) == "0001_notes"
+
+
+def test_invalid_module_sets_fail_before_inspection(
+    notes: ValidatedModule, sqlite_engine: Engine
+) -> None:
+    with sqlite_engine.connect() as connection:
+        assert plan_pending([], connection) == ()
+        with pytest.raises(DuplicateModuleName):
+            plan_pending([notes, notes], connection, schema="orders")
+        with pytest.raises(DuplicateNamespace):
+            plan_pending(
+                [notes, replace(notes, name="other")], connection, schema="orders"
+            )
+        with pytest.raises(SchemaNotSupported):
+            plan_pending([notes], connection, schema="orders")
+    with pytest.raises(DuplicateModuleName):
+        apply_pending([notes, notes], "invalid URL")

@@ -68,6 +68,25 @@ call or a copy.
 
 `validate_module` checks these rules. stillhead validates each module before it migrates it.
 
+## Inspect pending migrations
+
+Use an open connection to see what `apply_pending` would run without changing the database.
+
+```python
+from sqlalchemy import create_engine
+from stillhead import plan_pending
+
+engine = create_engine("sqlite:///app.db")
+with engine.connect() as connection:
+    for plan in plan_pending([SYNC, NOTES], connection):
+        print(plan.module.name, plan.current, plan.head, plan.pending)
+```
+
+`plan_pending` returns a tuple of frozen `MigrationPlan` objects in module name order.
+A missing stamp or head is `None`. Pending revisions are in upgrade order, with an empty
+tuple for a module at head or without revisions. For Postgres, pass `schema="orders"`
+on a connection with no open transaction.
+
 ## Apply migrations
 
 If only one instance starts at a time, call `apply_pending` at startup:

@@ -5,8 +5,13 @@ from typing import TYPE_CHECKING
 import pytest
 from sqlalchemy import create_engine, event, inspect, select, text
 
-from stillhead import apply_pending, commands, use_schema
-from stillhead.errors import AutocommitConnection, InvalidSchemaName, OpenTransaction
+from stillhead import apply_pending, commands, plan_pending, use_schema
+from stillhead.errors import (
+    AutocommitConnection,
+    DatabaseAheadOfBuild,
+    InvalidSchemaName,
+    OpenTransaction,
+)
 from stillhead.testing import (
     assert_migrations_match_models,
     empty_namespaces,
@@ -68,6 +73,37 @@ def test_refuses_a_name_that_would_close_the_quoting(postgres: Engine) -> None:
 
 
 # --- What it does -----------------------------------------------------------
+
+
+def test_planning_restores_the_search_path_even_on_a_bad_stamp(
+    notes: ValidatedModule, two_schemas: Engine
+) -> None:
+    apply_pending([notes], two_schemas, schema="tenant_a")
+    with two_schemas.connect() as connection:
+        before = _search_path(connection)
+        (tenant_a,) = plan_pending([notes], connection, schema="tenant_a")
+        assert tenant_a.current == "0001_notes"
+        assert tenant_a.pending == ()
+        assert not connection.in_transaction()
+        assert _search_path(connection) == before
+
+        (tenant_b,) = plan_pending([notes], connection, schema="tenant_b")
+        assert tenant_b.current is None
+        assert tenant_b.pending == ("0001_notes",)
+
+        with connection.begin() as transaction:
+            assert inspect(connection).get_table_names(schema="tenant_b") == []
+            connection.exec_driver_sql(
+                "UPDATE tenant_a.notes_alembic_version SET version_num = 'unknown'"
+            )
+            with pytest.raises(OpenTransaction):
+                plan_pending([notes], connection, schema="tenant_b")
+            assert connection.get_transaction() is transaction
+
+        with pytest.raises(DatabaseAheadOfBuild, match="unknown"):
+            plan_pending([notes], connection, schema="tenant_a")
+        assert not connection.in_transaction()
+        assert _search_path(connection) == before
 
 
 def test_migrations_land_in_the_schema_the_block_names(
