@@ -20,10 +20,6 @@ if TYPE_CHECKING:
     from stillhead._internal.module import ModuleMigrations, ValidatedModule
 
 
-def _validate_in_order(modules: Iterable[ModuleMigrations]) -> list[ValidatedModule]:
-    return validate_module_set(sorted(modules, key=lambda module: module.name))
-
-
 def plan_pending(
     modules: Iterable[ModuleMigrations],
     connection: Connection,
@@ -36,7 +32,8 @@ def plan_pending(
     DatabaseAheadOfBuild. The connection stays open. Without a schema, any
     existing transaction stays open too. A schema requires an idle connection.
     """
-    return _plans(_validate_in_order(modules), connection, schema)
+    listed = validate_module_set(sorted(modules, key=lambda module: module.name))
+    return _plans(listed, connection, schema)
 
 
 def _plans(
@@ -66,7 +63,7 @@ def iter_pending(
     "completed". A module with no pending revisions yields only "skipped".
     Errors propagate and the caller keeps the connection.
     """
-    listed = _validate_in_order(modules)
+    listed = validate_module_set(sorted(modules, key=lambda module: module.name))
     if connection.in_transaction():
         raise OpenTransaction(at_end_of_block=False)
     if _is_autocommit(connection):
@@ -107,7 +104,7 @@ def apply_pending(
     Does not lock the database: only one process can apply migrations at a
     time. Raises an error when a stamp is not a revision of this build.
     """
-    listed = _validate_in_order(modules)
+    listed = validate_module_set(sorted(modules, key=lambda module: module.name))
     with _with_engine(target) as engine, engine.connect() as connection:
         for _ in _iter_pending(listed, connection, schema):
             pass
