@@ -1,40 +1,26 @@
 # stillhead
 
-stillhead runs Alembic migrations for a database that several modules share.
-
-Each module owns its tables, revisions and version table. You can add revisions to different
-modules independently. See the [glossary](CONTEXT.md) for the terms used here.
+Run independent Alembic migrations for Python modules that share a database. Each module has its own tables, revisions and version table. You can upgrade one module or apply all pending revisions in one call.
 
 ## Install
 
-```console
-$ pip install stillhead
+```sh
+pip install stillhead
 ```
 
-Use Python 3.10 or later. For Postgres, install `psycopg[binary]`. SQLite needs no extra driver.
+Requires Python 3.10 or later. SQLite needs no extra driver. For PostgreSQL, also run `pip install 'psycopg[binary]'`.
 
-## Define a module
+## Create your first revision
 
-A module has three parts: its tables, its revisions and its definition.
-
-```python
-# myapp/notes/models.py
-from sqlalchemy import Column, MetaData, String, Table
-
-metadata = MetaData()
-
-note = Table(
-    "notes_note",
-    metadata,
-    Column("id", String(36), primary_key=True),
-)
-```
+Create `myapp/notes/versions/` in your Python package. Make sure the CLI can import `myapp.notes`. If you work from a source checkout, install your project with `pip install -e .` first.
 
 ```python
 # myapp/notes/migrations.py
+from sqlalchemy import Column, Integer, MetaData, Table
 from stillhead import define_module, versions_dir
 
-from myapp.notes.models import metadata
+metadata = MetaData()
+note = Table("notes_note", metadata, Column("id", Integer, primary_key=True))
 
 NOTES = define_module(
     name="notes",
@@ -43,312 +29,166 @@ NOTES = define_module(
 )
 ```
 
-Put the revisions in `myapp/notes/versions/`. Create that directory before the first revision.
+The `notes` module owns every table whose name starts with `notes_`, including `notes_alembic_version`. To change these defaults, pass `table_prefix` or `version_table_suffix` to `define_module`.
 
-The default version table combines the module prefix with `alembic_version`, giving
-`notes_alembic_version` here. Use `version_table_suffix` to change the suffix.
+- Give each module its own `MetaData` without a schema. Keep foreign keys within the module.
+- Use distinct module names and prefixes. Prefixes such as `notes_` and `notes_admin_` overlap. stillhead can only check the modules you pass together.
 
-### Rules
+Set the database URL for the CLI. Use `package.module:ATTRIBUTE` to select a module.
 
-- Start each table name with the module prefix. By default this is the module name followed
-  by an underscore, for example `notes_`.
-- Give each module its own `MetaData` with no schema.
-- Keep foreign keys within a module. Use an event, a call or a copy to share data across modules.
+```sh
+export STILLHEAD_DATABASE_URL=sqlite:///app.db
+stillhead revision --module myapp.notes.migrations:NOTES -m "create notes" --autogenerate
+```
 
-stillhead calls `validate_module` to check these rules before migration.
+Review the file in `myapp/notes/versions/` before you apply it. Use `stillhead` for autogeneration. Without its table filters, Alembic can propose dropping tables from other modules.
 
-## Inspect pending migrations
+## Preview and apply migrations
 
-Use `dry_run=True` to inspect the database without running any revisions.
+**SQLite:** [Enable foreign keys](#sqlite) before the first connection. Back up an existing database before migrating.
 
 ```python
 from sqlalchemy import create_engine
 from stillhead import apply_pending
+from myapp.notes.migrations import NOTES
 
 engine = create_engine("sqlite:///app.db")
-plans = apply_pending([SYNC, NOTES], engine, dry_run=True)
-for plan in plans:
+modules = [NOTES]  # Add other modules here.
+
+for plan in apply_pending(modules, engine, dry_run=True):
     print(plan.module.name, plan.current, plan.head, plan.pending)
+
+apply_pending(modules, engine)
 ```
 
-`apply_pending` returns a tuple of frozen `MigrationPlan` objects in module name order.
-Each plan describes the module before any upgrades. Missing stamps and heads are `None`.
-`pending` is a tuple of revision IDs in upgrade order. It is empty at head or without revisions.
-To read the stamps after upgrading, call again with `dry_run=True`.
+A dry run reads the database without applying revisions. Both calls return a tuple of `MigrationPlan` objects in module name order. Each plan describes the module **before** the upgrade.
 
-## Apply migrations
+| Field | Value |
+| --- | --- |
+| `module` | The module definition |
+| `current` | Revision ID stored in the database (the stamp), or `None` |
+| `head` | Latest revision ID in this build, or `None` |
+| `pending` | Revision IDs in upgrade order, or `()` if the module is up to date |
 
-If only one instance starts at a time, call `apply_pending([NOTES, SYNC], engine)` at startup.
-Both `apply_pending` and `iter_pending` accept an engine, a connection or a URL. They check
-every stamp before the first step and apply modules in name order.
+**Run migrations from one process at a time.** If several instances can start together, run migrations once before starting them. stillhead checks every stamp before the first upgrade. If a revision fails, earlier modules may already have committed.
 
-Use `iter_pending` to follow progress. If you might stop early, use `closing` to release the
-connection opened for an engine or URL, even if you keep a reference to the iterator.
+### Follow progress
+
+Use `iter_pending` instead of `apply_pending` to follow each module. Use `closing` if you might stop early.
 
 ```python
 from contextlib import closing
 from stillhead import iter_pending
 
-with closing(iter_pending([NOTES, SYNC], engine)) as steps:
+with closing(iter_pending(modules, engine)) as steps:
     for step in steps:
         print(step.module.name, step.state, step.plan.pending)
-        if step.module.name == "sync" and step.state == "started":
-            break  # Leave sync pending.
 ```
 
-Each frozen `MigrationStep` keeps the original plan.
+Each `MigrationStep` includes the original plan. Its `state` tells you what happened.
 
-- `started` pauses before the upgrade. Resuming runs it.
-- `completed` means the upgrade succeeded. It does not confirm an outer transaction committed.
-- `planned` is the only step for a pending module with `dry_run=True`.
-- `skipped` is the only step for a module with no pending revisions.
+| State | Meaning |
+| --- | --- |
+| `started` | Continue to run the upgrade. Break here to leave this module pending. |
+| `completed` | The upgrade succeeded. This does not confirm that an outer transaction committed. |
+| `planned` | A dry run found pending revisions. |
+| `skipped` | The module has no pending revisions. |
 
-Both functions leave your connection open and dispose only of engines they create from URLs.
-They read no environment variables.
+## CLI
 
-Use an idle connection with autocommit off for upgrades and for Postgres schema selection.
-A dry run without a schema leaves any open transaction untouched. With a schema, stillhead
-restores the original search path before each step.
-
-Errors propagate. Earlier modules may already have committed.
-
-**Run migrations from one process at a time.** Neither the Python API nor the CLI prevents
-concurrent runs. If several instances can start together, run migrations once with the CLI
-in a release step before starting them.
-
-## Use a schema
-
-On Postgres, pass the schema when you run migrations. Modules have no schema of their own.
-SQLite does not support `--schema`.
-
-```python
-apply_pending([NOTES, SYNC], engine, schema="orders")
+```sh
+stillhead status --module myapp.notes.migrations:NOTES
+stillhead plan --module myapp.notes.migrations:NOTES --json
+stillhead upgrade --module myapp.notes.migrations:NOTES
+stillhead current --module myapp.notes.migrations:NOTES
 ```
 
-Use `use_schema` to run individual commands on an open connection.
+- Repeat `--module` with `status` or `plan`. `status` counts pending revisions per module. `plan` checks the modules together and lists revisions in upgrade order.
+- `plan --json` returns an array in module name order. Each entry has `module` (the name), `current`, `head` and `pending`. Missing IDs are `null`.
+- `upgrade` applies revisions up to head. Use `--revision ID` to stop earlier or `--sql` to print SQL without applying it.
+- `downgrade` requires `--revision ID`. Use `--revision base` to undo all revisions.
+- Exit codes are `0` for success, `1` for command errors and `2` for invalid arguments. Pending revisions count as success for `status` and `plan`.
 
-```python
-from stillhead import commands, use_schema, validate_module
+## Connections and transactions
 
-with engine.connect() as connection, use_schema(connection, "orders"):
-    commands.upgrade(validate_module(NOTES), connection)
-```
+`apply_pending` and `iter_pending` accept a SQLAlchemy engine, a connection or a database URL. They leave connections you supply open. Only the CLI reads `STILLHEAD_DATABASE_URL`.
 
-`use_schema` sets the search path to one schema during the block. After the block, it sets the
-previous search path again. `use_schema(connection, None)` leaves the connection untouched.
-
-With a live connection, `use_schema` checks the server’s identifier length limit and verifies that
-Postgres selects the exact schema for the current role. Offline, `upgrade --sql` checks only
-the name’s syntax and the default 63-byte limit. It cannot check existence or access.
-
-- Select a single schema. A search path such as `orders, public` can cause autogenerate to
-  include drops for tables in `public`.
-- End your transactions inside the block. See [Transactions](#transactions).
-
-For one schema per tenant, apply the migrations once for each schema:
-
-```python
-for tenant in tenants:
-    apply_pending(MODULES, engine, schema=tenant)
-```
-
-Each schema then has its own version tables.
-
-## Use the CLI
-
-Set the database URL in `STILLHEAD_DATABASE_URL`.
-
-```console
-$ export STILLHEAD_DATABASE_URL=postgresql+psycopg://user:password@localhost:5432/app
-```
-
-Pass each module definition as `package.module:ATTRIBUTE`. Repeat `--module` for `status`
-or `plan`. `status` counts pending revisions for each module independently. `plan` validates
-the modules together and lists the IDs in upgrade order without running migrations.
-
-```console
-$ stillhead status --module myapp.notes.migrations:NOTES --module myapp.sync.migrations:SYNC
-notes        db=0002_tags        head=0002_tags        up to date
-sync         db=(none)           head=0001_initial     1 pending
-
-$ stillhead plan --module myapp.sync.migrations:SYNC --module myapp.notes.migrations:NOTES
-notes        db=0002_tags        head=0002_tags        up to date
-sync         db=(none)           head=0001_initial     1 pending
-  0001_initial
-
-$ stillhead upgrade   --module myapp.notes.migrations:NOTES
-$ stillhead upgrade   --module myapp.notes.migrations:NOTES --revision 0001_initial
-$ stillhead upgrade   --module myapp.notes.migrations:NOTES --sql
-$ stillhead current   --module myapp.notes.migrations:NOTES
-$ stillhead revision  --module myapp.notes.migrations:NOTES -m "add tags" --autogenerate
-$ stillhead downgrade --module myapp.notes.migrations:NOTES --revision base
-```
-
-- All commands accept `--schema`.
-- `plan --json` prints an array in module name order. Each object has `module`, `current`,
-  `head` and `pending`. Missing stamps and heads are `null`. Modules at head have an empty
-  `pending` array.
-- `upgrade --sql` prints SQL without changing the database.
-- `revision --autogenerate` writes a revision from the differences between models and database.
-- The CLI writes errors to stderr. Exit codes are `0` for success, `1` for command failure
-  and `2` for argument parsing errors. Pending revisions count as success for `status` and `plan`.
-
-Use `stillhead` for migrations. The `alembic` command lacks the module configuration and
-table filters, so autogenerate can propose dropping other modules’ tables.
-
-## Use `commands`
-
-Use `commands` for one module on your own connection. Pass the `ValidatedModule` returned by
-`validate_module`.
+For one module, pass a validated definition to `commands`.
 
 ```python
 from stillhead import commands, validate_module
 
 notes = validate_module(NOTES)
-
 with engine.connect() as connection:
     current, head, pending = commands.pending_revisions(notes, connection)
-    print(current, head, pending)  # 0001_notes 0002_tags ('0002_tags',)
-    commands.upgrade(notes, connection)  # to head
-    commands.database_revision(notes, connection)  # '0002_tags', or None
-    commands.downgrade(notes, connection, "base")
-
-commands.script_head(notes)  # '0002_tags', or None
-```
-
-`commands.pending_revisions` returns `(current, head, pending)`. The pending IDs are newest
-first. For upgrade order, use `apply_pending(modules, connection, dry_run=True)`.
-
-### Transactions
-
-- Commit or roll back before upgrading or selecting a schema. Even a read can start a
-  transaction. If one is open, stillhead raises `OpenTransaction` and changes nothing.
-- Read functions such as `commands.pending_revisions` end only the transactions they start.
-- End transactions inside a `use_schema` block. If a transaction is still open on exit,
-  `use_schema` rolls it back to restore the search path and raises `OpenTransaction`.
-- Disable autocommit for upgrades and schema selection. A failed revision cannot be rolled
-  back in autocommit mode, so stillhead raises `AutocommitConnection`.
-
-```python
-with engine.connect() as connection:
-    connection.execute(orders.insert(), rows)
-    connection.commit()  # without this line, the next call raises OpenTransaction
     commands.upgrade(notes, connection)
 ```
 
-## Test a module
+`commands.pending_revisions` lists IDs **newest first**. Use a dry run for upgrade order.
+
+Before an upgrade or schema selection, disable autocommit and end any open transaction. Even a read can start one. Otherwise, stillhead raises `AutocommitConnection` or `OpenTransaction`. A dry run without a schema leaves an existing transaction open.
+
+### PostgreSQL schemas
+
+Pass `schema="orders"` to `apply_pending` or `iter_pending`, or `--schema orders` to the CLI. For one schema per tenant, call the function once per schema. Each has its own version tables.
+
+Use `use_schema` for individual commands on a PostgreSQL connection.
 
 ```python
-import pytest
-from stillhead import validate_module, validate_module_set
-from stillhead.testing import assert_migrations_match_models, empty_namespaces
+from stillhead import use_schema
 
-MODULES = [NOTES, SYNC]
-
-
-@pytest.mark.parametrize("module", MODULES)
-def test_module_is_valid(module):
-    validate_module(module)
-
-
-def test_modules_can_share_a_database():
-    validate_module_set(MODULES)
-
-
-def test_revisions_match_models(engine):
-    with empty_namespaces(MODULES, engine):
-        for module in validate_module_set(MODULES):
-            assert_migrations_match_models(module, engine)
+with postgres_engine.connect() as connection, use_schema(connection, "orders"):
+    commands.upgrade(notes, connection)
 ```
 
-- `validate_module` checks the rules of one module. It needs no database.
-- `validate_module_set` checks each module. It also checks that no two modules have the same name,
-  and that no prefix starts another prefix.
-- `empty_namespaces` drops the tables of the modules before the block and after it.
-  If a view or foreign key outside the selected modules depends on one of these tables,
-  Postgres refuses the whole drop. The error detail identifies the dependency.
-- `assert_migrations_match_models` applies all the revisions, then compares the database with the
-  models.
+Give one schema name, such as `orders`. Use lowercase letters, digits and underscores. The first character cannot be a digit. The current role must have access to that exact schema. Offline, `upgrade --sql` checks only the name and the 63-byte limit. It cannot verify existence or access.
 
-Alembic does not compare row-level security policies, views, functions or triggers. The test
-cannot find a difference in them.
+End transactions inside `use_schema`. On exit, it restores the previous search path. If you leave a transaction open, it rolls it back and raises `OpenTransaction`.
 
-## Errors
+### SQLite
 
-Import stillhead errors from `stillhead.errors`.
-
-### `DatabaseAheadOfBuild`
-
-The stamp must exactly match a revision ID in this build. An abbreviation or an alias such
-as `head` is invalid as a stamp. A revision can be missing for two common reasons:
-
-- **A newer build migrated the database.** Install that build or a newer one. Do not move the
-  stamp back. Newer revisions may have removed columns that the older build needs.
-- **A branch changed a revision that the database already applied.** This usually happens to a
-  development database. Make a backup. Then set the stamp to the last revision that the two
-  branches share, or delete the database.
-
-```sql
-UPDATE notes_alembic_version SET version_num = '0006_last_shared';
-```
-
-The error exposes `module`, `stamped`, `head` and `version_table`. A module with no revisions
-in this build has `head=None`.
-
-### `IrreversibleRevision`
-
-Raise it in `downgrade()` when you cannot undo the revision without losing data.
-
-Do not write a `downgrade()` that does nothing. Alembic then changes the stamp, but not the tables,
-and the next upgrade fails.
-
-## SQLite
-
-Enable SQLite foreign key checks on each connection. Add this listener to your engine.
+Enable foreign keys on **each connection**. Register this listener immediately after you create the engine. SQLite ignores the setting inside a transaction.
 
 ```python
 from sqlalchemy import event
 
-
 @event.listens_for(engine, "connect")
-def _check_foreign_keys(dbapi_connection, _record):
-    cursor = dbapi_connection.cursor()
-    cursor.execute("PRAGMA foreign_keys=ON")
-    cursor.close()
+def enable_foreign_keys(dbapi_connection, _record):
+    dbapi_connection.execute("PRAGMA foreign_keys=ON")
 ```
 
-Use the `connect` event. Inside a transaction, SQLite ignores the pragma.
+stillhead temporarily disables enforcement during migrations and restores your setting afterwards. It checks the module’s foreign keys after each revision. A missing parent row raises `BrokenForeignKeys` and leaves the stamp unchanged.
 
-During a migration, stillhead turns the foreign key checks off, and then sets your value again.
-After each revision, it checks the foreign keys of the module. If a row points to a missing row,
-it raises `BrokenForeignKeys`, and the stamp stays at the previous revision.
+**Back up the database before migrating.** If a revision fails, SQLite can keep table changes even when it rolls back data changes. Restore the backup before you retry. SQLite does not support `--schema`.
 
-When a revision fails on SQLite, its data changes are rolled back. Its table changes can stay,
-because the SQLite driver commits a table change before the transaction starts. Make a backup
-before you migrate a SQLite database, and restore it if a revision fails.
+## Test migrations
 
-## Several services in one database
+Use a disposable test database. **`empty_namespaces` drops the modules’ tables before and after the block.** PostgreSQL refuses the entire drop if an outside view or foreign key depends on a selected table.
 
-`validate_module_set` sees only the modules that you give it. It does not see the modules of
-another service in the same database.
+```python
+from stillhead import validate_module_set
+from stillhead.testing import assert_migrations_match_models, empty_namespaces
 
-Give each service its own schema. If services share a schema, include the service name in
-each table prefix. For example, pass `table_prefix="orders_notes_"` to `define_module` and
-name the table `orders_notes_note`.
+def test_migrations(test_engine):
+    modules = validate_module_set([NOTES])
+    with empty_namespaces(modules, test_engine):
+        for module in modules:
+            assert_migrations_match_models(module, test_engine)
+```
 
-Avoid overlapping service names. The `admin_users` module of `auth` and the `users` module of
-`auth_admin` would both use `auth_admin_users_`.
+`validate_module_set` checks the definitions without a database. The assertion applies the revisions and compares the tables with the models. It cannot detect changes to views, functions, triggers or row-level security policies.
+
+## Migration errors
+
+Import exceptions from `stillhead.errors`.
+
+- **`DatabaseAheadOfBuild`** means the stamp does not exactly match a revision ID in this build. Abbreviations and `head` are invalid stamps. If a newer build migrated the database, use that build or a later one. Moving the stamp back cannot restore a removed column.
+- **`IrreversibleRevision`** is for downgrades that would lose data. Raise it in `downgrade()`. An empty function lets Alembic move the stamp without undoing the revision.
 
 ## PyInstaller
 
-Add the `versions/` directory of each module to the `datas` of your `.spec` file:
+Add each module’s `versions/` directory to `datas` in your `.spec` file. Match the destination to the Python import path.
 
 ```python
-a = Analysis(
-    ["boot.py"],
-    datas=[("src/myapp/notes/versions", "myapp/notes/versions")],
-)
+datas = [("src/myapp/notes/versions", "myapp/notes/versions")]
 ```
-
-The destination must match the import path of the module. stillhead adds its own files with its
-PyInstaller hook.
