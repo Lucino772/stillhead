@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import os
+from typing import TYPE_CHECKING, NoReturn
 
 import pytest
 from docker.errors import DockerException
@@ -15,21 +16,35 @@ if TYPE_CHECKING:
 
 POSTGRES_IMAGE = "postgres:18-alpine"
 
-NO_DOCKER = (
-    "Docker is not reachable, so the tiers that need a real Postgres cannot "
-    "run. The static guards and the SQLite tiers still did — those are the "
-    "ones that catch the data-destroying case. Start Docker to run this tier."
-)
+
+def unavailable(reason: str) -> NoReturn:
+    if os.environ.get("STILLHEAD_STRICT_INTEGRATION") == "1":
+        pytest.fail(reason, pytrace=False)
+    pytest.skip(reason)
+
+
+def pytest_itemcollected(item: pytest.Item) -> None:
+    """Label JUnit cases before setup so skips and fixture errors count too."""
+    if not isinstance(item, pytest.Function):
+        return
+    # prefix_engine requests its backend dynamically via getfixturevalue.
+    callspec = getattr(item, "callspec", None)
+    if "postgres" in item.fixturenames or (
+        callspec and callspec.params.get("prefix_engine") == "postgres"
+    ):
+        item.user_properties.append(("integration", "postgres"))
+    if "frozen_application" in item.fixturenames:
+        item.user_properties.append(("integration", "frozen"))
 
 
 @pytest.fixture(scope="session")
 def postgres() -> Iterator[Engine]:
-    """A Postgres container. Skips the test when Docker is not available."""
+    """Start Postgres 18 in Docker."""
     try:
         container = PostgresContainer(POSTGRES_IMAGE, driver="psycopg")
         container.start()
     except (DockerException, OSError) as error:
-        pytest.skip(f"{NO_DOCKER} ({error})")
+        unavailable(f"Cannot start {POSTGRES_IMAGE}. Check Docker. {error}")
 
     started = create_engine(container.get_connection_url())
     try:
