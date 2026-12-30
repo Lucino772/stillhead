@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from tests.integration.conftest import unavailable
+
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
@@ -65,9 +67,9 @@ coll = COLLECT(exe, a.binaries, a.datas, name='boot')
 def frozen_application(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
     """Build the bundle once, and return the path of the executable."""
     if shutil.which("pyinstaller") is None:
-        pytest.skip(
+        unavailable(
             "pyinstaller is not on PATH, so the frozen bundle cannot be built. "
-            "Every other tier still ran. `mise run deps:sync` installs it."
+            "`mise run deps:sync` installs it."
         )
 
     source = tmp_path_factory.mktemp("frozen-source")
