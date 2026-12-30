@@ -14,7 +14,6 @@ dependencies = ["alembic>=1.13", "sqlalchemy>=2.0"]
 [project.urls]
 Repository = "https://github.com/Lucino772/stillhead"
 Issues = "https://github.com/Lucino772/stillhead/issues"
-Changelog = "https://github.com/Lucino772/stillhead/blob/main/CHANGELOG.md"
 
 [project.scripts]
 stillhead = "stillhead._internal.cli:main"
