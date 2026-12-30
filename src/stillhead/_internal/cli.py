@@ -12,7 +12,7 @@ from alembic.util import CommandError
 from sqlalchemy import create_engine
 from sqlalchemy.exc import SQLAlchemyError
 
-from stillhead import commands, plan_pending
+from stillhead import apply_pending, commands
 from stillhead._internal.module import ModuleMigrations, ValidatedModule
 from stillhead._internal.schemas import use_schema
 from stillhead._internal.validation import validate_module
@@ -166,7 +166,7 @@ def _status(arguments: argparse.Namespace) -> int:
 def _plan(arguments: argparse.Namespace) -> int:
     modules = [load_module(reference) for reference in arguments.module]
     with _connection(arguments) as connection:
-        plans = plan_pending(modules, connection)
+        plans = apply_pending(modules, connection, dry_run=True)
 
     if arguments.json:
         rows = [

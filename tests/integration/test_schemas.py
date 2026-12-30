@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 import pytest
 from sqlalchemy import create_engine, event, inspect, select, text
 
-from stillhead import apply_pending, commands, plan_pending, use_schema
+from stillhead import apply_pending, commands, use_schema
 from stillhead._internal.cli import DATABASE_URL_VARIABLE, main
 from stillhead.errors import (
     AutocommitConnection,
@@ -83,13 +83,17 @@ def test_planning_restores_the_search_path_even_on_a_bad_stamp(
     apply_pending([notes], two_schemas, schema="tenant_a")
     with two_schemas.connect() as connection:
         before = _search_path(connection)
-        (tenant_a,) = plan_pending([notes], connection, schema="tenant_a")
+        (tenant_a,) = apply_pending(
+            [notes], connection, schema="tenant_a", dry_run=True
+        )
         assert tenant_a.current == "0001_notes"
         assert tenant_a.pending == ()
         assert not connection.in_transaction()
         assert _search_path(connection) == before
 
-        (tenant_b,) = plan_pending([notes], connection, schema="tenant_b")
+        (tenant_b,) = apply_pending(
+            [notes], connection, schema="tenant_b", dry_run=True
+        )
         assert tenant_b.current is None
         assert tenant_b.pending == ("0001_notes",)
 
@@ -99,11 +103,11 @@ def test_planning_restores_the_search_path_even_on_a_bad_stamp(
                 "UPDATE tenant_a.notes_alembic_version SET version_num = 'unknown'"
             )
             with pytest.raises(OpenTransaction):
-                plan_pending([notes], connection, schema="tenant_b")
+                apply_pending([notes], connection, schema="tenant_b", dry_run=True)
             assert connection.get_transaction() is transaction
 
         with pytest.raises(DatabaseAheadOfBuild, match="unknown"):
-            plan_pending([notes], connection, schema="tenant_a")
+            apply_pending([notes], connection, schema="tenant_a", dry_run=True)
         assert not connection.in_transaction()
         assert _search_path(connection) == before
 

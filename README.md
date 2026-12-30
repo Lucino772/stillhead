@@ -70,48 +70,63 @@ call or a copy.
 
 ## Inspect pending migrations
 
-Use an open connection to see what `apply_pending` would run without changing the database.
-
-```python
-from sqlalchemy import create_engine
-from stillhead import plan_pending
-
-engine = create_engine("sqlite:///app.db")
-with engine.connect() as connection:
-    for plan in plan_pending([SYNC, NOTES], connection):
-        print(plan.module.name, plan.current, plan.head, plan.pending)
-```
-
-`plan_pending` returns a tuple of frozen `MigrationPlan` objects in module name order.
-A missing stamp or head is `None`. Pending revisions are in upgrade order, with an empty
-tuple for a module at head or without revisions. For Postgres, pass `schema="orders"`
-on a connection with no open transaction.
-
-## Apply migrations
-
-If only one instance starts at a time, call `apply_pending` at startup:
+Use `dry_run=True` to inspect the database without running any revisions.
 
 ```python
 from sqlalchemy import create_engine
 from stillhead import apply_pending
 
 engine = create_engine("sqlite:///app.db")
-apply_pending([NOTES, SYNC], engine)
+plans = apply_pending([SYNC, NOTES], engine, dry_run=True)
+for plan in plans:
+    print(plan.module.name, plan.current, plan.head, plan.pending)
 ```
 
-`apply_pending`:
+**API change.** Replace `plan_pending(modules, connection)` with
+`apply_pending(modules, connection, dry_run=True)`. The separate `plan_pending` function
+has been removed. On success, `apply_pending` now returns a tuple of frozen `MigrationPlan`
+objects in module name order, including when it runs upgrades. Previously it returned `None`.
 
-- validates each module, and the modules together;
-- checks all stamps against the revision IDs of their modules before the first upgrade;
-- applies the pending revisions of each module, up to head;
-- does nothing when no revision is pending;
-- applies the modules in name order;
-- accepts an `Engine` or a URL, and disposes of the engine that it makes from a URL.
+Each plan describes the module **before** upgrades. A missing stamp or head is `None`.
+Pending IDs are in upgrade order. The tuple of IDs is empty for a module at head or without
+revisions. To read the new stamps after upgrading, call again with `dry_run=True`.
 
-If a revision fails, earlier modules may already have committed.
-`apply_pending` does not read environment variables.
+## Apply migrations
 
-**Run migrations from one process at a time.** Neither `apply_pending` nor the CLI prevents
+If only one instance starts at a time, call `apply_pending([NOTES, SYNC], engine)` at startup.
+Both `apply_pending` and `iter_pending` accept an engine, a connection or a URL. They check
+every stamp before the first step and apply modules in name order.
+
+Use `iter_pending` to follow progress. If you might stop early, use `closing` to release the
+connection opened for an engine or URL, even if you keep a reference to the iterator.
+
+```python
+from contextlib import closing
+from stillhead import iter_pending
+
+with closing(iter_pending([NOTES, SYNC], engine)) as steps:
+    for step in steps:
+        print(step.module.name, step.state, step.plan.pending)
+        if step.module.name == "sync" and step.state == "started":
+            break  # Leave sync pending.
+```
+
+Each frozen `MigrationStep` keeps the original plan.
+
+- `started` pauses before the upgrade. Resuming runs it.
+- `completed` means the upgrade succeeded. It does not confirm an outer transaction committed.
+- `planned` is the only step for a pending module with `dry_run=True`.
+- `skipped` is the only step for a module with no pending revisions.
+
+Both functions leave your connection open and dispose only of engines they create from URLs.
+They read no environment variables.
+Use an idle connection with autocommit off for upgrades. A dry run without a schema can
+inspect an open transaction and leaves it open. With `schema="orders"` on Postgres, use an
+idle connection even for a dry run. The original search path is back at every step.
+
+Errors propagate. Earlier modules may already have committed.
+
+**Run migrations from one process at a time.** Neither the Python API nor the CLI prevents
 concurrent runs. If several instances can start together, run migrations once with the CLI
 in a release step before starting them.
 
@@ -135,7 +150,7 @@ with engine.connect() as connection, use_schema(connection, "orders"):
 ```
 
 `use_schema` sets the search path to one schema during the block. After the block, it sets the
-previous search path again.
+previous search path again. `use_schema(connection, None)` leaves the connection untouched.
 
 With a live connection, `use_schema` checks the server’s identifier length limit and verifies that
 Postgres selects the exact schema for the current role. Offline, `upgrade --sql` checks only
@@ -189,8 +204,9 @@ $ stillhead downgrade --module myapp.notes.migrations:NOTES --revision base
 - The CLI exits with `0` on success, `1` on command failure and `2` for argument parsing errors.
   It writes errors to stderr.
 - `status` and `plan` exit with `0` even when revisions are pending.
-- `plan` validates the modules together and lists pending IDs in upgrade order without
-  running migrations. `plan --json` returns an array in module name order. Each object has
+- `plan` uses `apply_pending(..., dry_run=True)` to validate the modules together and list
+  pending IDs in upgrade order without running migrations.
+- `plan --json` returns an array in module name order. Each object has
   `module`, `current`, `head` and `pending`. Missing stamps and heads are `null`. Modules
   at head have an empty `pending` array.
 
@@ -221,7 +237,7 @@ Each function needs a valid module. `validate_module` returns one, with the type
 
 **Breaking change.** `commands.pending_revisions` now returns `(current, head, pending)`.
 If you only need the IDs, use `_, _, pending = commands.pending_revisions(notes, connection)`.
-The IDs are newest first. Use `plan_pending` for upgrade order.
+The IDs are newest first. Use `apply_pending(modules, connection, dry_run=True)` for upgrade order.
 
 Previously, a stamp on one side of a merge could cause `commands.pending_revisions` to
 omit a revision on the other branch. The pending IDs and the CLI status count now include
@@ -231,7 +247,7 @@ all revisions Alembic needs to reach head.
 
 stillhead never ends a transaction that it did not start.
 
-- Before you give a connection to `commands` or `use_schema`, commit or roll back. If a transaction
+- Before upgrading or selecting a schema, commit or roll back. If a transaction
   is open, stillhead raises `OpenTransaction` and changes nothing. This is also true for a
   transaction that only read data. It can hold a `SET` or a lock, and a rollback would lose them.
 - The read functions, such as `commands.pending_revisions`, end the transactions that they start.

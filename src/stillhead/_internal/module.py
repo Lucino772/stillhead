@@ -4,7 +4,7 @@ import importlib.resources
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, NewType
+from typing import TYPE_CHECKING, Literal, NewType
 
 from stillhead.errors import UnsupportedLayout
 
@@ -70,6 +70,18 @@ class MigrationPlan:
     current: str | None
     head: str | None
     pending: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class MigrationStep:
+    """One stage of applying a module's original plan."""
+
+    plan: MigrationPlan
+    state: Literal["started", "completed", "skipped", "planned"]
+
+    @property
+    def module(self) -> ValidatedModule:
+        return self.plan.module
 
 
 def define_module(
