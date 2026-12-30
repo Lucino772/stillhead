@@ -99,19 +99,32 @@ engine = create_engine("sqlite:///app.db")
 apply_pending([NOTES, SYNC], engine)
 ```
 
-`apply_pending`:
+`apply_pending` accepts an `Engine` or a URL. It disposes of the engine it creates from
+a URL and reads no environment variables.
 
-- validates each module, and the modules together;
-- checks all stamps against the revision IDs of their modules before the first upgrade;
-- applies the pending revisions of each module, up to head;
-- does nothing when no revision is pending;
-- applies the modules in name order;
-- accepts an `Engine` or a URL, and disposes of the engine that it makes from a URL.
+To follow progress, give `iter_pending` an open connection with no active transaction.
 
-If a revision fails, earlier modules may already have committed.
-`apply_pending` does not read environment variables.
+```python
+from stillhead import iter_pending
 
-**Run migrations from one process at a time.** Neither `apply_pending` nor the CLI prevents
+with engine.connect() as connection:
+    for step in iter_pending([NOTES, SYNC], connection):
+        print(step.module.name, step.state, step.plan.pending)
+```
+
+Both functions validate the module set and check every stamp before the first step.
+They apply modules in name order. Each frozen `MigrationStep` keeps the original plan.
+
+- `started` comes before the upgrade. Break here to stop before changing this module.
+  Resuming the iterator runs the upgrade.
+- `completed` means the upgrade succeeded. It does not confirm an outer transaction committed.
+- `skipped` is the only step for a module with no pending revisions.
+
+Errors propagate. Earlier modules may already have committed. `iter_pending` leaves your
+connection open.
+With `schema="orders"` on Postgres, the original search path is back at every step.
+
+**Run migrations from one process at a time.** Neither the Python API nor the CLI prevents
 concurrent runs. If several instances can start together, run migrations once with the CLI
 in a release step before starting them.
 
