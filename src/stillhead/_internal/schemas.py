@@ -45,10 +45,11 @@ def _check_identifier(schema: str, dialect: str) -> None:
 
 
 @contextmanager
-def use_schema(connection: Connection, schema: str) -> Generator[None]:
+def use_schema(connection: Connection, schema: str | None) -> Generator[None]:
     """Set the search path of the connection to one schema, during the block.
 
-    The connection must have no open transaction when the block starts. End
+    None leaves the connection and any transaction untouched. Otherwise,
+    the connection must have no open transaction when the block starts. End
     your transactions inside the block: a transaction that is still open when
     the block ends is rolled back, and an error is raised. After the block, sets
     the previous search path again.
@@ -57,6 +58,10 @@ def use_schema(connection: Connection, schema: str) -> Generator[None]:
     byte limit and must resolve the name exactly for the current role before
     the search path is committed.
     """
+    if schema is None:
+        yield
+        return
+
     _check_identifier(schema, connection.dialect.name)
     if connection.in_transaction():
         raise OpenTransaction(at_end_of_block=False)
