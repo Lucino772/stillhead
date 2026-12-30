@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, closing
 from typing import TYPE_CHECKING
 
-from sqlalchemy import Engine, create_engine
+from sqlalchemy import Connection, Engine, create_engine
 
 from stillhead._internal.commands import pending_revisions, upgrade
 from stillhead._internal.module import MigrationPlan, MigrationStep
@@ -15,108 +15,83 @@ from stillhead.errors import AutocommitConnection, OpenTransaction
 if TYPE_CHECKING:
     from collections.abc import Generator, Iterable
 
-    from sqlalchemy import Connection
-
-    from stillhead._internal.module import ModuleMigrations, ValidatedModule
-
-
-def plan_pending(
-    modules: Iterable[ModuleMigrations],
-    connection: Connection,
-    *,
-    schema: str | None = None,
-) -> tuple[MigrationPlan, ...]:
-    """Inspect every module in name order without running migrations.
-
-    A missing stamp or head is None. A stamp absent from this build raises
-    DatabaseAheadOfBuild. The connection stays open. Without a schema, any
-    existing transaction stays open too. A schema requires an idle connection.
-    """
-    listed = validate_module_set(sorted(modules, key=lambda module: module.name))
-    return _plans(listed, connection, schema)
-
-
-def _plans(
-    modules: Iterable[ValidatedModule], connection: Connection, schema: str | None
-) -> tuple[MigrationPlan, ...]:
-    plans = []
-    with use_schema(connection, schema) if schema is not None else nullcontext():
-        for module in modules:
-            current, head, pending = pending_revisions(module, connection)
-            plans.append(
-                MigrationPlan(
-                    module=module, current=current, head=head, pending=pending[::-1]
-                )
-            )
-    return tuple(plans)
-
-
-def iter_pending(
-    modules: Iterable[ModuleMigrations],
-    connection: Connection,
-    *,
-    schema: str | None = None,
-) -> Generator[MigrationStep]:
-    """Check every stamp, then apply modules in name order on an idle connection.
-
-    Resume after "started" to run the upgrade. A successful upgrade yields
-    "completed". A module with no pending revisions yields only "skipped".
-    Errors propagate and the caller keeps the connection.
-    """
-    listed = validate_module_set(sorted(modules, key=lambda module: module.name))
-    if connection.in_transaction():
-        raise OpenTransaction(at_end_of_block=False)
-    if _is_autocommit(connection):
-        raise AutocommitConnection
-    yield from _iter_pending(listed, connection, schema)
-
-
-def _iter_pending(
-    modules: Iterable[ValidatedModule], connection: Connection, schema: str | None
-) -> Generator[MigrationStep]:
-    for plan in _plans(modules, connection, schema):
-        if not plan.pending:
-            yield MigrationStep(plan=plan, state="skipped")
-            continue
-
-        yield MigrationStep(plan=plan, state="started")
-        # A caller can keep the iterator suspended indefinitely at either yield.
-        with use_schema(connection, schema) if schema is not None else nullcontext():
-            upgrade(plan.module, connection)
-        yield MigrationStep(plan=plan, state="completed")
+    from stillhead._internal.module import ModuleMigrations
 
 
 def apply_pending(
     modules: Iterable[ModuleMigrations],
-    target: Engine | str,
+    target: Engine | Connection | str,
     *,
     schema: str | None = None,
-) -> None:
-    """Apply the pending revisions of each module, up to head.
+    dry_run: bool = False,
+) -> tuple[MigrationPlan, ...]:
+    """Return each module's original plan in name order and apply it unless dry_run.
 
-    Checks all module stamps in name order before the first upgrade. Does nothing
-    when no revision is pending. Accepts an engine or a URL, and disposes of
-    the engine that it makes from a URL.
+    Check every stamp before upgrading. A later failure can leave earlier modules
+    committed. Only one process should run migrations at a time.
+    """
+    with closing(
+        iter_pending(modules, target, schema=schema, dry_run=dry_run)
+    ) as steps:
+        return tuple(
+            step.plan
+            for step in steps
+            if step.state in ("completed", "skipped", "planned")
+        )
 
-    Upgrades are not atomic across modules. A failure inside a revision
-    can leave earlier modules committed.
 
-    Does not lock the database: only one process can apply migrations at a
-    time. Raises an error when a stamp is not a revision of this build.
+def iter_pending(
+    modules: Iterable[ModuleMigrations],
+    target: Engine | Connection | str,
+    *,
+    schema: str | None = None,
+    dry_run: bool = False,
+) -> Generator[MigrationStep]:
+    """Yield progress for each module, keeping the original plan at every step.
+
+    Resume after "started" to upgrade. Dry runs yield "planned" for pending
+    modules. Close the iterator if stopping early to release resources it owns.
+    A dry run without a schema can use an existing transaction.
     """
     listed = validate_module_set(sorted(modules, key=lambda module: module.name))
-    with _with_engine(target) as engine, engine.connect() as connection:
-        for _ in _iter_pending(listed, connection, schema):
-            pass
+    with ExitStack() as stack:
+        if isinstance(target, Connection):
+            conn = target
+        else:
+            if isinstance(target, str):
+                engine = create_engine(target)
+                stack.callback(engine.dispose)
+            else:
+                engine = target
+            conn = stack.enter_context(engine.connect())
 
+        if not dry_run:
+            if conn.in_transaction():
+                raise OpenTransaction(at_end_of_block=False)
+            if _is_autocommit(conn):
+                raise AutocommitConnection
 
-@contextmanager
-def _with_engine(target: Engine | str):
-    if isinstance(target, Engine):
-        yield target
-    else:
-        engine = create_engine(target)
-        try:
-            yield engine
-        finally:
-            engine.dispose()
+        # Check every stamp and restore the search path before the first yield.
+        plans: list[MigrationPlan] = []
+        with use_schema(conn, schema):
+            for module in listed:
+                current, head, pending = pending_revisions(module, conn)
+                plans.append(
+                    MigrationPlan(
+                        module=module,
+                        current=current,
+                        head=head,
+                        pending=pending[::-1],
+                    )
+                )
+
+        for plan in plans:
+            if not plan.pending:
+                yield MigrationStep(plan=plan, state="skipped")
+            elif dry_run:
+                yield MigrationStep(plan=plan, state="planned")
+            else:
+                yield MigrationStep(plan=plan, state="started")
+                with use_schema(conn, schema):
+                    upgrade(plan.module, conn)
+                yield MigrationStep(plan=plan, state="completed")

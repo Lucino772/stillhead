@@ -77,7 +77,7 @@ class MigrationStep:
     """One stage of applying a module's original plan."""
 
     plan: MigrationPlan
-    state: Literal["started", "completed", "skipped"]
+    state: Literal["started", "completed", "skipped", "planned"]
 
     @property
     def module(self) -> ValidatedModule:

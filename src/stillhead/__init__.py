@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from stillhead._internal import commands
-from stillhead._internal.boot import apply_pending, iter_pending, plan_pending
+from stillhead._internal.boot import apply_pending, iter_pending
 from stillhead._internal.module import (
     MigrationPlan,
     MigrationStep,
@@ -22,7 +22,6 @@ __all__ = [
     "commands",
     "define_module",
     "iter_pending",
-    "plan_pending",
     "use_schema",
     "validate_module",
     "validate_module_set",

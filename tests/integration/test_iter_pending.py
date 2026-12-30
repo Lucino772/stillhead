@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import FrozenInstanceError
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pytest
-from sqlalchemy import MetaData
+from sqlalchemy import MetaData, event, inspect
 
 from stillhead import (
     MigrationStep,
@@ -12,12 +14,12 @@ from stillhead import (
     commands,
     define_module,
     iter_pending,
-    plan_pending,
 )
 from stillhead.errors import (
     AutocommitConnection,
     BrokenForeignKeys,
     DatabaseAheadOfBuild,
+    DuplicateModuleName,
     OpenTransaction,
 )
 from tests.integration.conftest import enforcing_foreign_keys
@@ -39,7 +41,13 @@ def test_steps_keep_the_original_plan_in_name_order(
     modules = [sync, notes, empty]
     apply_pending([notes], prefix_engine)
     with prefix_engine.connect() as connection:
-        plans = plan_pending(modules, connection)
+        plans = apply_pending(modules, connection, dry_run=True)
+        assert list(iter_pending(modules, connection, dry_run=True)) == [
+            MigrationStep(plan=plans[0], state="skipped"),
+            MigrationStep(plan=plans[1], state="skipped"),
+            MigrationStep(plan=plans[2], state="planned"),
+        ]
+        assert commands.database_revision(sync, connection) is None
         steps = list(iter_pending(iter(modules), connection))
         assert steps == [
             MigrationStep(plan=plans[0], state="skipped"),
@@ -56,8 +64,99 @@ def test_steps_keep_the_original_plan_in_name_order(
         assert not connection.in_transaction()
 
 
-def test_bad_last_stamp_prevents_even_the_first_step(
+def test_apply_returns_one_original_plan_per_module(
     notes: ValidatedModule, sync: ValidatedModule, prefix_engine: Engine
+) -> None:
+    modules = [sync, notes]
+    apply_pending([notes], prefix_engine)
+    before = apply_pending(iter(modules), prefix_engine, dry_run=True)
+    assert [p.module for p in before] == [notes, sync]
+    assert [p.pending for p in before] == [(), ("0001_sync",)]
+    with prefix_engine.connect() as connection:
+        assert apply_pending(modules, connection) == before
+        assert not connection.in_transaction()
+        assert commands.database_revision(sync, connection) == "0001_sync"
+    after = apply_pending(modules, prefix_engine)
+    assert [p.current for p in after] == ["0001_notes", "0001_sync"]
+    assert all(not p.pending for p in after)
+    assert apply_pending([], prefix_engine) == ()
+
+
+def test_validation_precedes_engine_creation_or_checkout(
+    notes: ValidatedModule, sqlite_engine: Engine
+) -> None:
+    with (
+        patch("stillhead._internal.boot.create_engine") as create,
+        patch.object(sqlite_engine, "connect") as connect,
+    ):
+        for target in ("sqlite://", sqlite_engine):
+            with pytest.raises(DuplicateModuleName):
+                apply_pending([notes, notes], target)
+            with pytest.raises(DuplicateModuleName):
+                next(iter_pending([notes, notes], target, dry_run=True))
+        create.assert_not_called()
+        connect.assert_not_called()
+
+
+@pytest.mark.parametrize("use_url", [False, True])
+def test_closing_releases_only_owned_resources(
+    notes: ValidatedModule, sqlite_engine: Engine, use_url: bool
+) -> None:
+    events: list[str] = []
+    event.listen(sqlite_engine, "checkout", lambda *_: events.append("checkout"))
+    event.listen(sqlite_engine, "checkin", lambda *_: events.append("checkin"))
+    event.listen(sqlite_engine, "engine_disposed", lambda *_: events.append("disposed"))
+    target = str(sqlite_engine.url) if use_url else sqlite_engine
+    with patch("stillhead._internal.boot.create_engine", return_value=sqlite_engine):
+        with closing(iter_pending([notes], target)) as steps:
+            assert events == []
+            for step in steps:
+                assert step.state == "started"
+                break
+            assert events == ["checkout"]
+        assert events == ["checkout", "checkin"] + (["disposed"] if use_url else [])
+        assert list(steps) == []
+    assert inspect(sqlite_engine).get_table_names() == []
+
+
+def test_url_engine_is_disposed_even_when_checkout_fails(
+    notes: ValidatedModule, sqlite_engine: Engine
+) -> None:
+    with (
+        patch("stillhead._internal.boot.create_engine", return_value=sqlite_engine),
+        patch.object(sqlite_engine, "connect", side_effect=RuntimeError("checkout")),
+        patch.object(sqlite_engine, "dispose", wraps=sqlite_engine.dispose) as dispose,
+        pytest.raises(RuntimeError, match="checkout"),
+    ):
+        apply_pending([notes], str(sqlite_engine.url))
+    dispose.assert_called_once_with()
+
+
+def test_url_dry_run_and_failure_release_resources(
+    notes: ValidatedModule, sqlite_engine: Engine
+) -> None:
+    url = str(sqlite_engine.url)
+    (plan,) = apply_pending([notes], url, dry_run=True)
+    assert plan.pending == ("0001_notes",)
+    assert inspect(sqlite_engine).get_table_names() == []
+    assert apply_pending([notes], url) == (plan,)
+    with sqlite_engine.begin() as connection:
+        connection.exec_driver_sql(
+            "UPDATE notes_alembic_version SET version_num = 'bad'"
+        )
+
+    with (
+        patch("stillhead._internal.boot.create_engine", return_value=sqlite_engine),
+        patch.object(sqlite_engine, "dispose", wraps=sqlite_engine.dispose) as dispose,
+        pytest.raises(DatabaseAheadOfBuild, match="bad"),
+    ):
+        apply_pending([notes], url)
+    dispose.assert_called_once_with()
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_bad_last_stamp_prevents_even_the_first_step(
+    notes: ValidatedModule, sync: ValidatedModule, prefix_engine: Engine, dry_run: bool
 ) -> None:
     apply_pending([sync], prefix_engine)
     with prefix_engine.connect() as connection:
@@ -66,7 +165,7 @@ def test_bad_last_stamp_prevents_even_the_first_step(
         )
         connection.commit()
         with pytest.raises(DatabaseAheadOfBuild, match="bad"):
-            next(iter_pending([sync, notes], connection))
+            next(iter_pending([sync, notes], connection, dry_run=dry_run))
         assert not connection.in_transaction()
         assert commands.database_revision(notes, connection) is None
 
@@ -120,6 +219,7 @@ def test_autocommit_fails_before_started(
     with prefix_engine.connect().execution_options(
         isolation_level="AUTOCOMMIT"
     ) as connection:
+        assert next(iter_pending([notes], connection, dry_run=True)).state == "planned"
         with pytest.raises(AutocommitConnection):
             next(iter_pending([notes], connection))
         assert not connection.in_transaction()
@@ -146,6 +246,16 @@ def upgrade():
             assert connection.exec_driver_sql("SHOW search_path").scalar_one() == before
             connection.rollback()
 
+        with closing(
+            iter_pending([notes], connection, schema="tenant_steps", dry_run=True)
+        ) as preview:
+            assert next(preview).state == "planned"
+            assert_restored()
+            transaction = connection.begin()
+        assert connection.get_transaction() is transaction
+        transaction.rollback()
+        assert_restored()
+
         steps = iter_pending([sync, other, notes], connection, schema="tenant_steps")
         for step in steps:
             assert (step.module, step.state) == (notes, "started")
@@ -159,14 +269,21 @@ def upgrade():
             next(steps)
         assert_restored()
         assert commands.database_revision(notes, connection) is None
-        plans = plan_pending([sync, other, notes], connection, schema="tenant_steps")
+        plans = apply_pending(
+            [sync, other, notes], connection, schema="tenant_steps", dry_run=True
+        )
         assert [p.current for p in plans] == ["0001_notes", None, None]
 
         steps = iter_pending([sync, notes], connection, schema="tenant_steps")
         assert next(steps).state == "skipped"
         assert_restored()
         assert next(steps).state == "started"
-        steps.close()
+        assert_restored()
+        transaction = connection.begin()
+        with pytest.raises(OpenTransaction):
+            next(steps)
+        assert connection.get_transaction() is transaction
+        transaction.rollback()
         assert_restored()
         connection.exec_driver_sql("DROP SCHEMA tenant_steps CASCADE")
         connection.commit()
@@ -203,4 +320,4 @@ def upgrade():
         assert not connection.in_transaction()
         assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
         connection.rollback()
-        assert plan_pending([bad], connection)[0].current is None
+        assert apply_pending([bad], connection, dry_run=True)[0].current is None
