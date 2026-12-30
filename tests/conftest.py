@@ -6,6 +6,9 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+# Only mise run test:installed runs these against an installed distribution.
+collect_ignore = ["smoke"]
+
 sys.path.insert(0, str(Path(__file__).parent / "fixtures"))
 
 # Import the fixtures after the path insert.

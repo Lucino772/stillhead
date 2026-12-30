@@ -95,7 +95,7 @@ jobs:
         with:
           name: dist
           path: dist/
-      - run: python -I tests/smoke.py ${{ matrix.install }}
+      - run: python -I scripts/check_installed.py ${{ matrix.install }}
 
   audit:
     name: Dependency audit
