@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING
 
 import pytest
 from sqlalchemy import create_engine, event, inspect, select, text
 
 from stillhead import apply_pending, commands, use_schema
+from stillhead._internal.cli import DATABASE_URL_VARIABLE, main
 from stillhead.errors import (
     AutocommitConnection,
     DatabaseAheadOfBuild,
@@ -108,6 +110,30 @@ def test_planning_restores_the_search_path_even_on_a_bad_stamp(
             apply_pending([notes], connection, schema="tenant_a", dry_run=True)
         assert not connection.in_transaction()
         assert _search_path(connection) == before
+
+
+def test_cli_plan_reads_only_the_selected_schema(
+    notes: ValidatedModule,
+    two_schemas: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    apply_pending([notes], two_schemas, schema="tenant_a")
+    monkeypatch.setenv(
+        DATABASE_URL_VARIABLE, two_schemas.url.render_as_string(hide_password=False)
+    )
+    arguments = [
+        "plan",
+        "--json",
+        "--module",
+        "mod_local.notes.module:MODULE",
+        "--schema",
+    ]
+    assert main([*arguments, "tenant_a"]) == 0
+    assert json.loads(capsys.readouterr().out)[0]["current"] == "0001_notes"
+    assert main([*arguments, "tenant_b"]) == 0
+    assert json.loads(capsys.readouterr().out)[0]["pending"] == ["0001_notes"]
+    assert _tables_in(two_schemas, "tenant_b") == set()
 
 
 def test_migrations_land_in_the_schema_the_block_names(

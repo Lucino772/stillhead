@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import json
 import os
 import sys
 from contextlib import contextmanager
@@ -11,7 +12,7 @@ from alembic.util import CommandError
 from sqlalchemy import create_engine
 from sqlalchemy.exc import SQLAlchemyError
 
-from stillhead import commands
+from stillhead import apply_pending, commands
 from stillhead._internal.module import ModuleMigrations, ValidatedModule
 from stillhead._internal.schemas import use_schema
 from stillhead._internal.validation import validate_module
@@ -44,6 +45,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if command_name == "status":
             return _status(arguments)
+        if command_name == "plan":
+            return _plan(arguments)
         if command_name == "upgrade":
             return _upgrade(arguments)
         if command_name == "downgrade":
@@ -160,6 +163,35 @@ def _status(arguments: argparse.Namespace) -> int:
     return 0
 
 
+def _plan(arguments: argparse.Namespace) -> int:
+    modules = [load_module(reference) for reference in arguments.module]
+    with _connection(arguments) as connection:
+        plans = apply_pending(modules, connection, dry_run=True)
+
+    if arguments.json:
+        rows = [
+            {
+                "module": plan.module.name,
+                "current": plan.current,
+                "head": plan.head,
+                "pending": plan.pending,
+            }
+            for plan in plans
+        ]
+        print(json.dumps(rows, indent=2))
+        return 0
+
+    for plan in plans:
+        print(
+            format_status_line(
+                plan.module.name, plan.current, plan.head, len(plan.pending)
+            )
+        )
+        for revision in plan.pending:
+            print(f"  {revision}")
+    return 0
+
+
 def format_status_line(
     name: str,
     applied: str | None,
@@ -185,7 +217,7 @@ def _database_url() -> str:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="stillhead",
-        description="Run the migrations of one module.",
+        description="Inspect and run module migrations.",
     )
     subcommands = parser.add_subparsers(dest="command", required=True)
 
@@ -217,6 +249,15 @@ def _parser() -> argparse.ArgumentParser:
     status.add_argument(
         "--module", action="append", help=f"{MODULE_HELP}; repeat per module"
     )
+
+    plan = subcommand("plan", "list pending revisions in upgrade order")
+    plan.add_argument(
+        "--module",
+        action="append",
+        required=True,
+        help=f"{MODULE_HELP}; repeat per module",
+    )
+    plan.add_argument("--json", action="store_true", help="print the plan as JSON")
 
     current = subcommand("current", "the database's revision")
     current.add_argument("--module", required=True, help=MODULE_HELP)

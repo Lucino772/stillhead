@@ -2,10 +2,8 @@
 
 stillhead runs Alembic migrations for a database that several modules share.
 
-Each module owns its tables, its revisions and its version table. Two people can add revisions to
-two modules at the same time, and they get no merge conflict.
-
-Each word in this README has one meaning. See [CONTEXT.md](CONTEXT.md).
+Each module owns its tables, revisions and version table. You can add revisions to different
+modules independently. See the [glossary](CONTEXT.md) for the terms used here.
 
 ## Install
 
@@ -13,9 +11,7 @@ Each word in this README has one meaning. See [CONTEXT.md](CONTEXT.md).
 $ pip install stillhead
 ```
 
-Install a database driver too. SQLite needs nothing. Postgres needs `psycopg[binary]`.
-
-stillhead needs Python 3.10 or later.
+Use Python 3.10 or later. For Postgres, install `psycopg[binary]`. SQLite needs no extra driver.
 
 ## Define a module
 
@@ -49,24 +45,17 @@ NOTES = define_module(
 
 Put the revisions in `myapp/notes/versions/`. Create that directory before the first revision.
 
-The version table of the module is `notes_alembic_version`: the prefix and the suffix
-`alembic_version`. To use another suffix, give `version_table_suffix`.
+The default version table combines the module prefix with `alembic_version`, giving
+`notes_alembic_version` here. Use `version_table_suffix` to change the suffix.
 
 ### Rules
 
-A module must obey these rules:
+- Start each table name with the module prefix. By default this is the module name followed
+  by an underscore, for example `notes_`.
+- Give each module its own `MetaData` with no schema.
+- Keep foreign keys within a module. Use an event, a call or a copy to share data across modules.
 
-- Start the name of each table with the prefix. The default prefix is the module name and an
-  underscore, for example `notes_`.
-- Put only the tables of the module in its `MetaData`.
-- Do not give the `MetaData` a schema.
-- Do not add a foreign key to a table of another module.
-
-A foreign key between two tables of one module is correct. A foreign key to another module is
-not: the two modules are then one module. To use data from another module, get it with an event, a
-call or a copy.
-
-`validate_module` checks these rules. stillhead validates each module before it migrates it.
+stillhead calls `validate_module` to check these rules before migration.
 
 ## Inspect pending migrations
 
@@ -82,14 +71,10 @@ for plan in plans:
     print(plan.module.name, plan.current, plan.head, plan.pending)
 ```
 
-**API change.** Replace `plan_pending(modules, connection)` with
-`apply_pending(modules, connection, dry_run=True)`. The separate `plan_pending` function
-has been removed. On success, `apply_pending` now returns a tuple of frozen `MigrationPlan`
-objects in module name order, including when it runs upgrades. Previously it returned `None`.
-
-Each plan describes the module **before** upgrades. A missing stamp or head is `None`.
-Pending IDs are in upgrade order. The tuple of IDs is empty for a module at head or without
-revisions. To read the new stamps after upgrading, call again with `dry_run=True`.
+`apply_pending` returns a tuple of frozen `MigrationPlan` objects in module name order.
+Each plan describes the module before any upgrades. Missing stamps and heads are `None`.
+`pending` is a tuple of revision IDs in upgrade order. It is empty at head or without revisions.
+To read the stamps after upgrading, call again with `dry_run=True`.
 
 ## Apply migrations
 
@@ -120,9 +105,10 @@ Each frozen `MigrationStep` keeps the original plan.
 
 Both functions leave your connection open and dispose only of engines they create from URLs.
 They read no environment variables.
-Use an idle connection with autocommit off for upgrades. A dry run without a schema can
-inspect an open transaction and leaves it open. With `schema="orders"` on Postgres, use an
-idle connection even for a dry run. The original search path is back at every step.
+
+Use an idle connection with autocommit off for upgrades and for Postgres schema selection.
+A dry run without a schema leaves any open transaction untouched. With a schema, stillhead
+restores the original search path before each step.
 
 Errors propagate. Earlier modules may already have committed.
 
@@ -132,15 +118,14 @@ in a release step before starting them.
 
 ## Use a schema
 
-This section is for Postgres. SQLite has no schemas.
-
-A module never has a schema. Give the schema when you apply the migrations:
+On Postgres, pass the schema when you run migrations. Modules have no schema of their own.
+SQLite does not support `--schema`.
 
 ```python
 apply_pending([NOTES, SYNC], engine, schema="orders")
 ```
 
-On a connection that you open yourself, use `use_schema`:
+Use `use_schema` to run individual commands on an open connection.
 
 ```python
 from stillhead import commands, use_schema, validate_module
@@ -156,8 +141,8 @@ With a live connection, `use_schema` checks the server’s identifier length lim
 Postgres selects the exact schema for the current role. Offline, `upgrade --sql` checks only
 the name’s syntax and the default 63-byte limit. It cannot check existence or access.
 
-- Give one schema. Do not give a list such as `orders, public`: autogenerate then sees the tables
-  in `public` and drops them.
+- Select a single schema. A search path such as `orders, public` can cause autogenerate to
+  include drops for tables in `public`.
 - End your transactions inside the block. See [Transactions](#transactions).
 
 For one schema per tenant, apply the migrations once for each schema:
@@ -171,18 +156,25 @@ Each schema then has its own version tables.
 
 ## Use the CLI
 
-The CLI reads the database URL from `STILLHEAD_DATABASE_URL`:
+Set the database URL in `STILLHEAD_DATABASE_URL`.
 
 ```console
 $ export STILLHEAD_DATABASE_URL=postgresql+psycopg://user:password@localhost:5432/app
 ```
 
-`--module` gives the import path of a module definition, as `package.module:ATTRIBUTE`:
+Pass each module definition as `package.module:ATTRIBUTE`. Repeat `--module` for `status`
+or `plan`. `status` counts pending revisions for each module independently. `plan` validates
+the modules together and lists the IDs in upgrade order without running migrations.
 
 ```console
 $ stillhead status --module myapp.notes.migrations:NOTES --module myapp.sync.migrations:SYNC
 notes        db=0002_tags        head=0002_tags        up to date
 sync         db=(none)           head=0001_initial     1 pending
+
+$ stillhead plan --module myapp.sync.migrations:SYNC --module myapp.notes.migrations:NOTES
+notes        db=0002_tags        head=0002_tags        up to date
+sync         db=(none)           head=0001_initial     1 pending
+  0001_initial
 
 $ stillhead upgrade   --module myapp.notes.migrations:NOTES
 $ stillhead upgrade   --module myapp.notes.migrations:NOTES --revision 0001_initial
@@ -192,19 +184,22 @@ $ stillhead revision  --module myapp.notes.migrations:NOTES -m "add tags" --auto
 $ stillhead downgrade --module myapp.notes.migrations:NOTES --revision base
 ```
 
-- Each command accepts `--schema`.
-- `--sql` prints the SQL. It does not change the database.
-- `--autogenerate` compares the models with the database, and writes the difference as a new
-  revision.
-- The CLI exits with `0` when it succeeds and with `1` when it fails. It writes errors to stderr.
-- `status` exits with `0`, also when revisions are pending.
+- All commands accept `--schema`.
+- `plan --json` prints an array in module name order. Each object has `module`, `current`,
+  `head` and `pending`. Missing stamps and heads are `null`. Modules at head have an empty
+  `pending` array.
+- `upgrade --sql` prints SQL without changing the database.
+- `revision --autogenerate` writes a revision from the differences between models and database.
+- The CLI writes errors to stderr. Exit codes are `0` for success, `1` for command failure
+  and `2` for argument parsing errors. Pending revisions count as success for `status` and `plan`.
 
-Do not use the `alembic` command. It cannot find the configuration, and it does not filter out the
-tables of other modules. Autogenerate then drops those tables.
+Use `stillhead` for migrations. The `alembic` command lacks the module configuration and
+table filters, so autogenerate can propose dropping other modules’ tables.
 
 ## Use `commands`
 
-`commands` does what the CLI does, on a connection that you open:
+Use `commands` for one module on your own connection. Pass the `ValidatedModule` returned by
+`validate_module`.
 
 ```python
 from stillhead import commands, validate_module
@@ -221,30 +216,18 @@ with engine.connect() as connection:
 commands.script_head(notes)  # '0002_tags', or None
 ```
 
-Each function needs a valid module. `validate_module` returns one, with the type
-`ValidatedModule`. A type checker refuses a module that is not valid.
-
-**Breaking change.** `commands.pending_revisions` now returns `(current, head, pending)`.
-If you only need the IDs, use `_, _, pending = commands.pending_revisions(notes, connection)`.
-The IDs are newest first. Use `apply_pending(modules, connection, dry_run=True)` for upgrade order.
-
-Previously, a stamp on one side of a merge could cause `commands.pending_revisions` to
-omit a revision on the other branch. The pending IDs and the CLI status count now include
-all revisions Alembic needs to reach head.
+`commands.pending_revisions` returns `(current, head, pending)`. The pending IDs are newest
+first. For upgrade order, use `apply_pending(modules, connection, dry_run=True)`.
 
 ### Transactions
 
-stillhead never ends a transaction that it did not start.
-
-- Before upgrading or selecting a schema, commit or roll back. If a transaction
-  is open, stillhead raises `OpenTransaction` and changes nothing. This is also true for a
-  transaction that only read data. It can hold a `SET` or a lock, and a rollback would lose them.
-- The read functions, such as `commands.pending_revisions`, end the transactions that they start.
-  They do not end a transaction that was already open.
-- End your transactions inside a `use_schema` block. If a transaction is still open when the block
-  ends, `use_schema` rolls it back to restore the search path, and raises `OpenTransaction`.
-- Do not use a connection in autocommit mode. A failed revision cannot be rolled back on it, so
-  stillhead raises `AutocommitConnection`.
+- Commit or roll back before upgrading or selecting a schema. Even a read can start a
+  transaction. If one is open, stillhead raises `OpenTransaction` and changes nothing.
+- Read functions such as `commands.pending_revisions` end only the transactions they start.
+- End transactions inside a `use_schema` block. If a transaction is still open on exit,
+  `use_schema` rolls it back to restore the search path and raises `OpenTransaction`.
+- Disable autocommit for upgrades and schema selection. A failed revision cannot be rolled
+  back in autocommit mode, so stillhead raises `AutocommitConnection`.
 
 ```python
 with engine.connect() as connection:
@@ -292,16 +275,15 @@ cannot find a difference in them.
 
 ## Errors
 
-All errors are in `stillhead.errors`. Each message tells you how to fix the problem. Two errors
-need more explanation.
+Import stillhead errors from `stillhead.errors`.
 
 ### `DatabaseAheadOfBuild`
 
 The stamp must exactly match a revision ID in this build. An abbreviation or an alias such
 as `head` is invalid as a stamp. A revision can be missing for two common reasons:
 
-- **A newer build migrated the database.** Install that build, or a newer one. Do not change the
-  stamp to an older revision: the newer revisions can delete columns that the old build uses.
+- **A newer build migrated the database.** Install that build or a newer one. Do not move the
+  stamp back. Newer revisions may have removed columns that the older build needs.
 - **A branch changed a revision that the database already applied.** This usually happens to a
   development database. Make a backup. Then set the stamp to the last revision that the two
   branches share, or delete the database.
@@ -310,8 +292,8 @@ as `head` is invalid as a stamp. A revision can be missing for two common reason
 UPDATE notes_alembic_version SET version_num = '0006_last_shared';
 ```
 
-The error has four attributes: `module`, `stamped`, `head` and `version_table`. `head` is `None`
-when the build has no revisions at all, for example when a package lost its `versions/` directory.
+The error exposes `module`, `stamped`, `head` and `version_table`. A module with no revisions
+in this build has `head=None`.
 
 ### `IrreversibleRevision`
 
@@ -322,8 +304,7 @@ and the next upgrade fails.
 
 ## SQLite
 
-SQLite does not check foreign keys unless you tell it to, on each connection. stillhead does not
-change your engine. Add this listener yourself:
+Enable SQLite foreign key checks on each connection. Add this listener to your engine.
 
 ```python
 from sqlalchemy import event
@@ -351,16 +332,12 @@ before you migrate a SQLite database, and restore it if a revision fails.
 `validate_module_set` sees only the modules that you give it. It does not see the modules of
 another service in the same database.
 
-Give each service its own schema. If services must share a schema, start each prefix with the
-service name:
+Give each service its own schema. If services share a schema, include the service name in
+each table prefix. For example, pass `table_prefix="orders_notes_"` to `define_module` and
+name the table `orders_notes_note`.
 
-```python
-define_module(name="notes", ..., table_prefix="orders_notes_")
-```
-
-Then a service name must not be the start of another service name. For example, `auth` with the
-module `admin_users`, and `auth_admin` with the module `users`, both make the prefix
-`auth_admin_users_`.
+Avoid overlapping service names. The `admin_users` module of `auth` and the `users` module of
+`auth_admin` would both use `auth_admin_users_`.
 
 ## PyInstaller
 
