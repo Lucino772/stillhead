@@ -197,9 +197,8 @@ from stillhead import commands, validate_module
 notes = validate_module(NOTES)
 
 with engine.connect() as connection:
-    commands.pending_revisions(notes, connection)  # ('0002_tags',), newest first
-    plan = commands.pending_revisions(notes, connection, as_plan=True)
-    print(plan.current, plan.head, plan.pending)  # pending in upgrade order
+    current, head, pending = commands.pending_revisions(notes, connection)
+    print(current, head, pending)  # 0001_notes 0002_tags ('0002_tags',)
     commands.upgrade(notes, connection)  # to head
     commands.database_revision(notes, connection)  # '0002_tags', or None
     commands.downgrade(notes, connection, "base")
@@ -210,10 +209,13 @@ commands.script_head(notes)  # '0002_tags', or None
 Each function needs a valid module. `validate_module` returns one, with the type
 `ValidatedModule`. A type checker refuses a module that is not valid.
 
-**Branched histories.** Previously, `commands.pending_revisions` could omit a revision on
-the other branch when the database was stamped on one side of a merge. Both forms now
-include every revision Alembic needs to reach head. The default tuple lists the newest
-first. With `as_plan=True`, the command returns a `MigrationPlan` in upgrade order.
+**Breaking change.** `commands.pending_revisions` now returns `(current, head, pending)`.
+If you only need the IDs, use `_, _, pending = commands.pending_revisions(notes, connection)`.
+The IDs are newest first. Use `plan_pending` for upgrade order.
+
+Previously, a stamp on one side of a merge could cause `commands.pending_revisions` to
+omit a revision on the other branch. The pending IDs and the CLI status count now include
+all revisions Alembic needs to reach head.
 
 ### Transactions
 

@@ -15,6 +15,7 @@ from stillhead import (
     plan_pending,
     validate_module,
 )
+from stillhead._internal.cli import DATABASE_URL_VARIABLE, main
 from stillhead.errors import (
     DatabaseAheadOfBuild,
     DuplicateModuleName,
@@ -93,22 +94,47 @@ def test_pending_revisions_reads_the_stamp_once_per_call(
             commands, "database_revision", wraps=commands.database_revision
         ) as read,
     ):
-        pending: tuple[str, ...] = commands.pending_revisions(notes, connection)
-        assert pending == ("0001_notes",)
-        read.assert_called_once_with(notes, connection)
-        read.reset_mock()
-
-        plan: MigrationPlan = commands.pending_revisions(
-            notes, connection, as_plan=True
-        )
-        assert plan == MigrationPlan(
-            module=notes, current=None, head="0001_notes", pending=("0001_notes",)
+        assert commands.pending_revisions(notes, connection) == (
+            None,
+            "0001_notes",
+            ("0001_notes",),
         )
         read.assert_called_once_with(notes, connection)
         assert not connection.in_transaction()
 
 
-def test_both_forms_include_the_other_branch_alembic_upgrades(
+def test_status_uses_one_inspection_per_module(
+    notes: ValidatedModule,
+    sqlite_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    apply_pending([notes], sqlite_engine)
+    monkeypatch.setenv(DATABASE_URL_VARIABLE, str(sqlite_engine.url))
+    arguments = [
+        "status",
+        "--module",
+        "mod_local.sync.module:MODULE",
+        "--module",
+        "mod_local.notes.module:MODULE",
+    ]
+    with (
+        patch.object(
+            commands, "database_revision", wraps=commands.database_revision
+        ) as read,
+        patch.object(commands, "script_head") as head,
+    ):
+        assert main(arguments) == 0
+    assert [call.args[0].name for call in read.call_args_list] == ["notes", "sync"]
+    head.assert_not_called()
+    lines = capsys.readouterr().out.splitlines()
+    assert [" ".join(line.split()) for line in lines] == [
+        "notes db=0001_notes head=0001_notes up to date",
+        "sync db=(none) head=0001_sync 1 pending",
+    ]
+
+
+def test_pending_revisions_and_plan_include_the_other_branch_alembic_upgrades(
     prefix_engine: Engine, tmp_path: Path
 ) -> None:
     # The IDs deliberately sort in a different order from the upgrades.
@@ -138,18 +164,17 @@ def downgrade():
         applied: list[str] = []
         connection.info["applied"] = applied
         (fresh,) = plan_pending([module], connection)
-        assert commands.pending_revisions(module, connection) == fresh.pending[::-1]
+        _, _, pending = commands.pending_revisions(module, connection)
+        assert pending == fresh.pending[::-1]
         commands.upgrade(module, connection, "zulu")
         applied.clear()
 
-        pending = commands.pending_revisions(module, connection)
+        current, head, pending = commands.pending_revisions(module, connection)
         assert pending == ("finish", "joined", "alpha")
-        assert commands.pending_revisions(module, connection, as_plan=False) == pending
-        plan = commands.pending_revisions(module, connection, as_plan=True)
-        assert plan_pending([module], connection) == (plan,)
+        (plan,) = plan_pending([module], connection)
         assert applied == []
-        assert plan.current == "zulu"
-        assert plan.head == "finish"
+        assert current == plan.current == "zulu"
+        assert head == plan.head == "finish"
         assert plan.pending == ("alpha", "joined", "finish")
         commands.upgrade(module, connection)
         assert tuple(applied) == plan.pending

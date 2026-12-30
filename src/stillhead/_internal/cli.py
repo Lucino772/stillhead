@@ -148,12 +148,13 @@ def _status(arguments: argparse.Namespace) -> int:
 
     with _connection(arguments) as connection:
         for module in sorted(modules, key=lambda named: named.name):
+            current, head, pending = commands.pending_revisions(module, connection)
             print(
                 format_status_line(
                     module.name,
-                    applied=commands.database_revision(module, connection),
-                    head=commands.script_head(module),
-                    pending=len(commands.pending_revisions(module, connection)),
+                    applied=current,
+                    head=head,
+                    pending=len(pending),
                 )
             )
     return 0

@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 from sqlalchemy import Engine, create_engine
 
 from stillhead._internal.commands import pending_revisions, upgrade
+from stillhead._internal.module import MigrationPlan
 from stillhead._internal.schemas import use_schema
 from stillhead._internal.validation import validate_module_set
 
@@ -14,11 +15,7 @@ if TYPE_CHECKING:
 
     from sqlalchemy import Connection
 
-    from stillhead._internal.module import (
-        MigrationPlan,
-        ModuleMigrations,
-        ValidatedModule,
-    )
+    from stillhead._internal.module import ModuleMigrations, ValidatedModule
 
 
 def plan_pending(
@@ -41,9 +38,15 @@ def plan_pending(
 def _plans(
     modules: Iterable[ValidatedModule], connection: Connection
 ) -> tuple[MigrationPlan, ...]:
-    return tuple(
-        pending_revisions(module, connection, as_plan=True) for module in modules
-    )
+    plans = []
+    for module in modules:
+        current, head, pending = pending_revisions(module, connection)
+        plans.append(
+            MigrationPlan(
+                module=module, current=current, head=head, pending=pending[::-1]
+            )
+        )
+    return tuple(plans)
 
 
 def apply_pending(

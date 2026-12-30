@@ -95,15 +95,15 @@ def test_the_full_lifecycle_runs_for_both_modules(
     with schema_engine.connect() as connection:
         for module in (alpha, beta):
             assert commands.script_head(module) == f"0001_{module.name}"
-            assert commands.pending_revisions(module, connection) == (
-                f"0001_{module.name}",
-            )
+            _, _, pending = commands.pending_revisions(module, connection)
+            assert pending == (f"0001_{module.name}",)
 
         commands.upgrade(alpha, connection)
         commands.upgrade(beta, connection)
 
         for module in (alpha, beta):
-            assert commands.pending_revisions(module, connection) == ()
+            _, _, pending = commands.pending_revisions(module, connection)
+            assert pending == ()
 
         commands.downgrade(beta, connection, "base")
         commands.downgrade(alpha, connection, "base")
@@ -185,8 +185,9 @@ def test_apply_pending_brings_every_module_up(
     }
 
     with schema_engine.connect() as connection:
-        assert commands.pending_revisions(alpha, connection) == ()
-        assert commands.pending_revisions(beta, connection) == ()
+        for module in (alpha, beta):
+            _, _, pending = commands.pending_revisions(module, connection)
+            assert pending == ()
 
 
 def test_apply_pending_is_a_no_op_the_second_time_for_a_schema_module(
@@ -196,7 +197,8 @@ def test_apply_pending_is_a_no_op_the_second_time_for_a_schema_module(
     apply_pending([alpha], schema_engine)
 
     with schema_engine.connect() as connection:
-        assert commands.pending_revisions(alpha, connection) == ()
+        _, _, pending = commands.pending_revisions(alpha, connection)
+        assert pending == ()
 
 
 def test_apply_pending_brings_every_prefix_module_to_head(
@@ -205,8 +207,9 @@ def test_apply_pending_brings_every_prefix_module_to_head(
     apply_pending([notes, sync], prefix_engine)
 
     with prefix_engine.connect() as connection:
-        assert commands.pending_revisions(notes, connection) == ()
-        assert commands.pending_revisions(sync, connection) == ()
+        for module in (notes, sync):
+            _, _, pending = commands.pending_revisions(module, connection)
+            assert pending == ()
 
 
 def test_apply_pending_is_a_no_op_when_already_current(
@@ -345,7 +348,8 @@ def test_a_dead_stamp_in_one_module_leaves_the_others_readable(
     _stamp(sync, prefix_engine, SQUASHED_AWAY)
 
     with prefix_engine.connect() as connection:
-        assert commands.pending_revisions(notes, connection) == ()
+        _, _, pending = commands.pending_revisions(notes, connection)
+        assert pending == ()
 
         with pytest.raises(DatabaseAheadOfBuild) as raised:
             commands.pending_revisions(sync, connection)
@@ -421,12 +425,20 @@ def test_a_stamp_of_this_build_is_accepted(
     notes: ValidatedModule, prefix_engine: Engine
 ) -> None:
     with prefix_engine.connect() as connection:
-        assert commands.pending_revisions(notes, connection) == ("0001_notes",)
+        assert commands.pending_revisions(notes, connection) == (
+            None,
+            "0001_notes",
+            ("0001_notes",),
+        )
 
     apply_pending([notes], prefix_engine)
 
     with prefix_engine.connect() as connection:
-        assert commands.pending_revisions(notes, connection) == ()
+        assert commands.pending_revisions(notes, connection) == (
+            "0001_notes",
+            "0001_notes",
+            (),
+        )
 
 
 # --- Offline SQL -------------------------------------------------------------
