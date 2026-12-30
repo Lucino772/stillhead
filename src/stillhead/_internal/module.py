@@ -62,6 +62,16 @@ type. A copy made with changes keeps this type: validate the copy again.
 """
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class MigrationPlan:
+    """One module's stamp, head and pending revisions in upgrade order."""
+
+    module: ValidatedModule
+    current: str | None
+    head: str | None
+    pending: tuple[str, ...]
+
+
 def define_module(
     *,
     name: str,

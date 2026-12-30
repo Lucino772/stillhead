@@ -1,18 +1,52 @@
 from __future__ import annotations
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from typing import TYPE_CHECKING
 
 from sqlalchemy import Engine, create_engine
 
 from stillhead._internal.commands import pending_revisions, upgrade
+from stillhead._internal.module import MigrationPlan
 from stillhead._internal.schemas import use_schema
 from stillhead._internal.validation import validate_module_set
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
-    from stillhead._internal.module import ModuleMigrations
+    from sqlalchemy import Connection
+
+    from stillhead._internal.module import ModuleMigrations, ValidatedModule
+
+
+def plan_pending(
+    modules: Iterable[ModuleMigrations],
+    connection: Connection,
+    *,
+    schema: str | None = None,
+) -> tuple[MigrationPlan, ...]:
+    """Inspect every module in name order without running migrations.
+
+    A missing stamp or head is None. A stamp absent from this build raises
+    DatabaseAheadOfBuild. The connection stays open. Without a schema, any
+    existing transaction stays open too. A schema requires an idle connection.
+    """
+    listed = validate_module_set(sorted(modules, key=lambda module: module.name))
+    with use_schema(connection, schema) if schema is not None else nullcontext():
+        return _plans(listed, connection)
+
+
+def _plans(
+    modules: Iterable[ValidatedModule], connection: Connection
+) -> tuple[MigrationPlan, ...]:
+    plans = []
+    for module in modules:
+        current, head, pending = pending_revisions(module, connection)
+        plans.append(
+            MigrationPlan(
+                module=module, current=current, head=head, pending=pending[::-1]
+            )
+        )
+    return tuple(plans)
 
 
 def apply_pending(
@@ -41,12 +75,9 @@ def apply_pending(
         if schema is not None:
             stack.enter_context(use_schema(connection, schema))
 
-        pending_by_module = [
-            (module, pending_revisions(module, connection)) for module in listed
-        ]
-        for module, pending in pending_by_module:
-            if pending:
-                upgrade(module, connection)
+        for plan in _plans(listed, connection):
+            if plan.pending:
+                upgrade(plan.module, connection)
 
 
 @contextmanager

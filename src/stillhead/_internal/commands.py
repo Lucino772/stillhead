@@ -102,17 +102,19 @@ def script_head(module: ValidatedModule) -> str | None:
 
 
 def pending_revisions(
-    module: ValidatedModule,
-    connection: Connection,
-) -> tuple[str, ...]:
-    """Return the pending revisions of the module, newest first.
+    module: ValidatedModule, connection: Connection
+) -> tuple[str | None, str | None, tuple[str, ...]]:
+    """Return the current stamp, head and pending revision IDs, newest first.
 
-    Raises an error when the stamp is not a revision of this build.
+    Include unapplied revisions on other branches needed for a merge.
+    Raise an error when the stamp is not a revision of this build.
     """
     scripts, head, current = _checked_history(module, connection, _build_config(module))
     if head is None:
-        return ()
-    return tuple(script.revision for script in scripts.iterate_revisions(head, current))
+        return current, head, ()
+    # Match Alembic upgrade even when the stamp is on one side of a merge.
+    revisions = scripts.iterate_revisions(head, current, implicit_base=True)
+    return current, head, tuple(script.revision for script in revisions)
 
 
 def _checked_history(

@@ -55,7 +55,8 @@ def test_reading_with_stillhead_then_upgrading_works(
     sync: ValidatedModule, prefix_engine: Engine
 ) -> None:
     with prefix_engine.connect() as connection:
-        assert commands.pending_revisions(sync, connection) == ("0001_sync",)
+        _, _, pending = commands.pending_revisions(sync, connection)
+        assert pending == ("0001_sync",)
         assert not connection.in_transaction()
 
         commands.upgrade(sync, connection)

@@ -68,6 +68,25 @@ call or a copy.
 
 `validate_module` checks these rules. stillhead validates each module before it migrates it.
 
+## Inspect pending migrations
+
+Use an open connection to see what `apply_pending` would run without changing the database.
+
+```python
+from sqlalchemy import create_engine
+from stillhead import plan_pending
+
+engine = create_engine("sqlite:///app.db")
+with engine.connect() as connection:
+    for plan in plan_pending([SYNC, NOTES], connection):
+        print(plan.module.name, plan.current, plan.head, plan.pending)
+```
+
+`plan_pending` returns a tuple of frozen `MigrationPlan` objects in module name order.
+A missing stamp or head is `None`. Pending revisions are in upgrade order, with an empty
+tuple for a module at head or without revisions. For Postgres, pass `schema="orders"`
+on a connection with no open transaction.
+
 ## Apply migrations
 
 If only one instance starts at a time, call `apply_pending` at startup:
@@ -178,7 +197,8 @@ from stillhead import commands, validate_module
 notes = validate_module(NOTES)
 
 with engine.connect() as connection:
-    commands.pending_revisions(notes, connection)  # ('0002_tags',), newest first
+    current, head, pending = commands.pending_revisions(notes, connection)
+    print(current, head, pending)  # 0001_notes 0002_tags ('0002_tags',)
     commands.upgrade(notes, connection)  # to head
     commands.database_revision(notes, connection)  # '0002_tags', or None
     commands.downgrade(notes, connection, "base")
@@ -188,6 +208,14 @@ commands.script_head(notes)  # '0002_tags', or None
 
 Each function needs a valid module. `validate_module` returns one, with the type
 `ValidatedModule`. A type checker refuses a module that is not valid.
+
+**Breaking change.** `commands.pending_revisions` now returns `(current, head, pending)`.
+If you only need the IDs, use `_, _, pending = commands.pending_revisions(notes, connection)`.
+The IDs are newest first. Use `plan_pending` for upgrade order.
+
+Previously, a stamp on one side of a merge could cause `commands.pending_revisions` to
+omit a revision on the other branch. The pending IDs and the CLI status count now include
+all revisions Alembic needs to reach head.
 
 ### Transactions
 
