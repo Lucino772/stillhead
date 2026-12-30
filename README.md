@@ -152,6 +152,7 @@ Enable foreign keys on **each connection**. Register this listener immediately a
 ```python
 from sqlalchemy import event
 
+
 @event.listens_for(engine, "connect")
 def enable_foreign_keys(dbapi_connection, _record):
     dbapi_connection.execute("PRAGMA foreign_keys=ON")
@@ -168,6 +169,7 @@ Use a disposable test database. **`empty_namespaces` drops the modules’ tables
 ```python
 from stillhead import validate_module_set
 from stillhead.testing import assert_migrations_match_models, empty_namespaces
+
 
 def test_migrations(test_engine):
     modules = validate_module_set([NOTES])
